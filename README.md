@@ -97,11 +97,16 @@
 5. **NVMe and AHCI at ring 3**: the three NIC/disk driver migrations are done
    (virtio-blk, virtio-net, e1000 — each a CPL=3 domain on its OWN rings); NVMe and
    AHCI still run ring-0 proofs.
-6. **aarch64, past the smoke**: the HAL seam (ADR-0011) is guarded by a gate
-   (the policy core cross-builds for `aarch64-unknown-none-softfloat`) and a
-   `-M virt` boot smoke is live (PL011 markers + a semihosting exit, gate
-   `aa64`); what remains is the real second boot — MMU, exception vectors,
-   the driver stack — a named P2 slice, not a redesign.
+6. **aarch64 — the SECOND BOOT is live** (P1-4 complete): past the smoke,
+   `examples/aarch64-boot` boots a real kernel on `-M virt,virtualization=on`
+   — the EL2→EL1 drop, Rust-built translation tables + the MMU on (T0SZ=16,
+   device/normal blocks), a full exception-vector table, an `svc #0x42` round
+   trip, and a demand-map fault round trip whose store lands 1 GiB below its
+   VA and is read back through the identity map (VA≠PA, proven; gate
+   `aa64-boot`). The HAL seam (ADR-0011) is guarded in the same suite (the
+   policy core cross-builds for `aarch64-unknown-none-softfloat`). What
+   remains for the architecture is the driver stack and the policy port —
+   engineering on a boot that already exists, not a bring-up.
 7. **KVM and real hardware**: never run — this sandbox is TCG-only.
 
 Live and lane-proven (the gaps the list above is NOT about): the ring-3 syscall

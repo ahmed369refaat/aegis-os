@@ -155,7 +155,7 @@ pass. The host mirror is `tests/pkg_lane_cli.rs`. The packed citizen's
 congruence (vaddr ≡ file offset mod 4096, the loader's own gate) is
 pinned at build time by `scripts/check-citizen.py`.
 
-## 6. The second architecture — the aarch64 smoke (P1-4)
+## 6. The second architecture — the smoke AND the second boot (P1-4)
 
 The smoke (`examples/aarch64-smoke`, gate `aa64`) proves the whole
 path with the SAME toolchain — no aarch64 binutils, no cross-gcc:
@@ -176,6 +176,39 @@ kernel's platform-independent logic, must cross-build while only the
 x86 boot stub exists (ADR-0011). The emulator itself was a download
 away (`qemu-system-arm` from the same Debian pool that built the x86
 toolchain — see `tools/qemu-system-aarch64`).
+
+### 6b. The SECOND BOOT (gate `aa64-boot`) — the real kernel bring-up
+
+`examples/aarch64-boot` boots a second kernel on
+`-M virt,virtualization=on -m 1G`: RUST code building the translation
+tables and driving `asm!` sysregs, `global_asm!` for the boot stub and
+the exception vectors. Five proofs, every one a grepped marker and the
+exit REQUIRED (rc=0 — a hang fails):
+
+```text
+[AA64] boot: EL2 entry, dropped to EL1 (eret)    HCR_EL2.RW=1, SPSR/ELR, eret
+[AA64] mmu on: T0SZ=16 1GiB blocks, TTBR0=...    L0[0] -> L1 (device low GiB,
+                                                  normal-WB identity RAM)
+[AA64] vm round-trip: .data write/read-back ok   the data + device paths
+[AA64] handler: svc caught (ESR=..., imm=0x42)   EC=0x15 verified, eret back
+[AA64] handler: data abort VA=... -> installed   EC=0x25, FAR read, 1-GiB block
+[AA64] demand map: retried store ok; readback    VA != PA (a 1-GiB shift); the
+                                                  word read back through the
+                                                  identity map
+[AA64] semihosting SYS_EXIT                      rc=0 required
+```
+
+The four bugs found live on the way (the full story is the module
+doc): HCR_EL2.RW's reset is 0, so the first eret took Illegal
+Execution State into an empty EL2 vector (the `-d int` trace pinned
+it in one look); T0SZ=25 starts the walk AT L1, so a TTBR0 L0 table
+is never consulted — level-1 faults with provably-correct tables (the
+QEMU monitor dumped them); an L1 block's output base is bits [47:30]
+ONLY, so the unaligned 0x60000000 base silently truncated to
+0x40000000 and the store landed a GiB off (a `pmemsave` RAM dump
+found the pattern exactly where the truncation put it); and the
+smoke's hand-counted-marker-length lesson is designed out here —
+markers are Rust `&[u8]` slices, `len()` by construction.
 
 ## 7. The build order (why boot.sh's steps are numbered)
 
