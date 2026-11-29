@@ -94,7 +94,7 @@
    syscall surface it needs (the v1 Linux ABI lane) is live but far from complete.
 4. **SMP**: single CPU only; all driver domains are lane-green but the scheduler, — the honest verdict is ADR-0042: x86 stays BSP-only; the aarch64 P2-4 bring-up (ADR-0037) is the model and the x86 INIT-SIPI-SIPI / trampoline / per-CPU design is written there, not coded.
    the frame pool and the broker tables are single-CPU shapes.
-5. **NVMe and AHCI at ring 3 — CLOSED**: the five driver migrations are done Audio (ADR-0040) is closed too; GPU (virtio-gpu, ADR-0041) is in progress — an explicit WIP lane, not in the matrix; Wi-Fi cannot be proved on QEMU (ADR-0042).
+5. **NVMe and AHCI at ring 3 — CLOSED**: the five driver migrations are done Audio (ADR-0040) and GPU (virtio-gpu, ADR-0041) are closed too — the GPU domain's own image is on the host's scanout, checked pixel by pixel; Wi-Fi cannot be proved on QEMU (ADR-0042).
    (virtio-blk, virtio-net, e1000, NVMe since P2-2/ADR-0035, AHCI since
    P3-1/ADR-0039 — each a CPL=3 domain on its OWN rings/pages, its read
    byte-identical to the ring-0 path's). What still runs at ring 0 is the

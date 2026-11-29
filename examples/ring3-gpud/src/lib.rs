@@ -282,7 +282,7 @@ core::arch::global_asm!(
     mov dword ptr [0x4032FC], 0
     mov dword ptr [0x403258], 1
     mov dword ptr [0x40325C], 4
-    gpu_cmd 0x0102, 32, 1
+    gpu_cmd 0x0106, 32, 1
     cmp eax, 0x1100
     jne fail_resp
 
@@ -293,7 +293,7 @@ core::arch::global_asm!(
     mov dword ptr [0x403264], 64
     mov dword ptr [0x403268], 0
     mov dword ptr [0x40326C], 1
-    gpu_cmd 0x0104, 48, 0
+    gpu_cmd 0x0103, 48, 0
     cmp eax, 0x1100
     jne fail_resp
     mov qword ptr [0x403068], 6
@@ -343,7 +343,7 @@ core::arch::global_asm!(
     mov dword ptr [0x403264], 64
     mov qword ptr [0x403268], 0
     mov dword ptr [0x403270], 1
-    gpu_cmd 0x0106, 48, 0
+    gpu_cmd 0x0105, 56, 0
     cmp eax, 0x1100
     jne fail_resp
 
@@ -354,7 +354,7 @@ core::arch::global_asm!(
     mov dword ptr [0x403264], 64
     mov dword ptr [0x403268], 1
     mov dword ptr [0x40326C], 0
-    gpu_cmd 0x0105, 48, 0
+    gpu_cmd 0x0104, 48, 0
     cmp eax, 0x1100
     jne fail_resp
     mov qword ptr [0x403068], 8
@@ -364,7 +364,7 @@ core::arch::global_asm!(
      * scanout; the screendump after the teardown proves it) */
     mov dword ptr [0x403258], 1
     mov dword ptr [0x40325C], 0
-    gpu_cmd 0x0103, 32, 0
+    gpu_cmd 0x0107, 32, 0
     cmp eax, 0x1100
     jne fail_resp
     mov [0x403060], r15

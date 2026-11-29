@@ -304,7 +304,7 @@ pub(crate) fn gpudom_step<const N: usize>(
             && used_idx == 7
             && types01 == 0x0000_1100_0000_1101
             && (types6 & 0xFFFF_FFFF) == 0x1100
-            && lens01 == 0x0000_0018_0000_0118
+            && lens01 == 0x0000_0018_0000_0198
             && px_first == 0xFFFF_0000
             && px_last == 0xFF00_00FF;
         match run.exit {

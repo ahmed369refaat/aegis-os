@@ -255,6 +255,10 @@ case "${1:-}" in
                   -audiodev wav,id=snd0,out.frequency=48000,path=target/hda-proof.wav
                   -device ich9-intel-hda
                   -device hda-duplex,audiodev=snd0
+                  # P3-3 (ADR-0041): virtio-gpu — the ring-3 GPU
+                  # domain's device; the scanout it leaves behind is
+                  # dumped over this QMP socket after the teardown.
+                  -device virtio-gpu-pci,id=gpud,disable-legacy=on,iommu_platform=on
                   -qmp unix:/tmp/qmp.sock,server,nowait
                   -drive id=vd0,if=none,format=raw,file=target/vdisk0.img
                   -device pcie-root-port,id=rp0,bus=pcie.0
@@ -374,6 +378,14 @@ case "${1:-}" in
       "[HDAD] the DMA engine moved the data: LPIB wrapped"
       "[HDAD] containment: region 1 refused, offset 0x4000 (one past the window) refused AND counted"
       "[HDAD] domain torn down: channel, mapping, identity"
+      # P3-3 (ADR-0041): the FIRST display driver — virtio-gpu as a
+      # ring-3 domain: the negotiation, the control queue, a 64x64
+      # resource over its own pages, the scanout, the transfer; the
+      # scanout the host dumps is checked below (check_gpu.py).
+      "[GPUD] driver-domains=1"
+      "[GPUD] the host shows it"
+      "[GPUD] containment: region 4 refused"
+      "[GPUD] domain torn down: channel, mapping, identity"
       "[KBD2] negotiated scancode set 2, ack="  # the real 0xF0/0x02 exchange
       "[EXT2] hello.txt (inode 12, 17 bytes): \"HELLO-AEGIS-EXT2.\" ← read-only ext2 over AHCI"  # the mount LIVE (ADR-0014: the stale FIS was three driver bugs)
       "[EXT2] /bin/hello: "  # K20 (P0-3): the gcc ELF read off the disk into the exec registry
@@ -1156,6 +1168,15 @@ grep -qF "(virtio-blk) → dom" "$LOG" || { echo "VERIFY FAIL: the virtio-blk cl
   if [ "${1:-}" = "--verify-audio" ] || [ "${1:-}" = "--verify-q35" ]; then
     if ! python3 "$(dirname "$0")/scripts/check_wav.py" target/hda-proof.wav; then
       echo "VERIFY FAIL: the WAV the host heard does not match the domain's sample pattern"
+      ok=0
+    fi
+  fi
+  # P3-3 (ADR-0041): the GPU proof's HOST half — the scanout the device
+  # still shows after the domain is gone must be, pixel for pixel, the
+  # image the ring-3 domain placed in its own four pages.
+  if [ "${1:-}" = "--verify-gpu" ] || [ "${1:-}" = "--verify-q35" ]; then
+    if ! python3 "$(dirname "$0")/scripts/check_gpu.py" /tmp/screen-gpu.ppm; then
+      echo "VERIFY FAIL: the scanout the host dumped does not match the domain's image"
       ok=0
     fi
   fi

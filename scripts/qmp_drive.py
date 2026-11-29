@@ -62,7 +62,7 @@ if MODE == "ps2":
 # P3-3 (ADR-0041): the GPU lane — the ring-3 domain tears down after
 # its TRANSFER + FLUSH and the device keeps showing the image; dump the
 # scanout of the NAMED device after the teardown marker.
-if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+if MODE == "gpu":
     if not wait_marker("[GPUD] domain torn down"):
         sys.exit("kernel never tore the GPU domain down")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -139,6 +139,14 @@ else:
 # Phase 4 (the text console): the console arms at the END of the
 # driver phase — wait for its marker, let the banner settle, and
 # capture the text plane for the pixel check.
+# P3-3 (ADR-0041): the ring-3 GPU domain's scanout — after the
+# teardown the device still shows the transferred image; dump it.
+if wait_marker("[GPUD] domain torn down"):
+    time.sleep(0.5)
+    cmd("screendump", {"filename": "/tmp/screen-gpu.ppm", "device": "gpud"})
+    print("qmp-drive: gpu screen captured", flush=True)
+else:
+    print("qmp-drive: no GPU teardown marker (the device absent?)", flush=True)
 if not wait_marker("[GFX2] text console"):
     sys.exit("kernel never armed the text console")
 time.sleep(1.0)

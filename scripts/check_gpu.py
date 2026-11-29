@@ -36,8 +36,10 @@ def read_ppm(path):
     data = open(path, "rb").read()
     if data[:2] != b"P6":
         fail(f"{path} is not a binary PPM (magic {data[:2]!r})")
-    tokens, pos = [], 2
-    while len(tokens) < 4:
+    # "P6" then THREE ASCII fields separated by whitespace (comments
+    # allowed), then ONE whitespace byte, then the raster.
+    fields, pos = [], 2
+    while len(fields) < 3:
         while pos < len(data) and data[pos : pos + 1].isspace():
             pos += 1
         if data[pos : pos + 1] == b"#":
@@ -47,9 +49,11 @@ def read_ppm(path):
         start = pos
         while pos < len(data) and not data[pos : pos + 1].isspace():
             pos += 1
-        tokens.append(data[start:pos])
+        fields.append(data[start:pos])
     pos += 1  # the single whitespace after maxval
-    w, h, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+    w, h, maxval = int(fields[0]), int(fields[1]), int(fields[2])
+    if len(data) - pos < w * h * 3:
+        fail(f"{path}: truncated raster ({len(data) - pos} B < {w * h * 3})")
     px = np.frombuffer(data, np.uint8, w * h * 3, pos).reshape(h, w, 3)
     return w, h, maxval, px
 
