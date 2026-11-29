@@ -20,6 +20,7 @@ pub(crate) mod testharness;
 
 mod acpi;
 mod ahci;
+mod ahcidom;
 mod broker;
 pub(crate) mod console;
 mod e1k;
@@ -178,6 +179,13 @@ pub fn driver_stack_step<const N: usize>(
                 // controller onto its OWN queues at CPL=3).
                 nvmedom::nvmedom_step(k, pool, out, &mut broker, &inv);
                 ahci::ahci_step(k, pool, out, &mut broker, &inv);
+                // P3-1 (ADR-0039): the THIRD migrated storage driver —
+                // the AHCI as a ring-3 driver domain, right after the
+                // ring-0 proof whose disk witnesses it verifies against
+                // (the port is free: the ring-0 session closed, and the
+                // domain stops the port and reprograms it onto its OWN
+                // page at CPL=3).
+                ahcidom::ahcidom_step(k, pool, out, &mut broker, &inv);
                 // Phase 6 S5: the M3 exit criterion — files that survive
                 // the reboot (after the AHCI file demos, its own disk).
                 persist::persist_step(k, pool, out, &mut broker, &mut inv, &mut domains, &dmar);

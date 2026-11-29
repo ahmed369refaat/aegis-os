@@ -19,6 +19,54 @@ use crate::strutil::line;
 /// data page).
 pub const AHCI_OWNER: u32 = 47;
 
+// ── P3-1: the ring-0 proof's WITNESSES for the driver-domain path's
+// byte-identity check (`ahcidom`): IDENTIFY word 0, the serial's first
+// 8 bytes, and two words of sector 0 — the protective MBR's partition
+// entry (+0x1C0: type 0xEE + the start LBA) and its signature
+// (+0x1F8: 0x55AA in the high word). Sector 0's FIRST bytes are zero on
+// a GPT disk (the boot-code area), so a witness there would be vacuous;
+// these two carry the image's own layout. `captured` is 0 until the
+// ring-0 path has read every one of them.
+struct AhciTruth {
+    captured: core::sync::atomic::AtomicU8,
+    id_word0: core::sync::atomic::AtomicU64,
+    id_serial: core::sync::atomic::AtomicU64,
+    sec0_c0: core::sync::atomic::AtomicU64,
+    sec0_f8: core::sync::atomic::AtomicU64,
+}
+
+static TRUTH: AhciTruth = AhciTruth {
+    captured: core::sync::atomic::AtomicU8::new(0),
+    id_word0: core::sync::atomic::AtomicU64::new(0),
+    id_serial: core::sync::atomic::AtomicU64::new(0),
+    sec0_c0: core::sync::atomic::AtomicU64::new(0),
+    sec0_f8: core::sync::atomic::AtomicU64::new(0),
+};
+
+/// The ring-0 path's witnesses — (IDENTIFY word 0, IDENTIFY serial
+/// bytes 20..27, sector 0 @ +0x1C0, sector 0 @ +0x1F8) — or `None`
+/// when the ring-0 proof did not read them all. The AHCI driver
+/// domain's own reads of the same disk must match byte-for-byte.
+#[must_use]
+pub fn ahci_truth() -> Option<(u64, u64, u64, u64)> {
+    use core::sync::atomic::Ordering::SeqCst;
+    if TRUTH.captured.load(SeqCst) == 0 {
+        return None;
+    }
+    Some((
+        TRUTH.id_word0.load(SeqCst),
+        TRUTH.id_serial.load(SeqCst),
+        TRUTH.sec0_c0.load(SeqCst),
+        TRUTH.sec0_f8.load(SeqCst),
+    ))
+}
+
+/// Record one witness (the SeqCst store pairs with the load above; the
+/// capture flag is written LAST).
+fn record(witness: &core::sync::atomic::AtomicU64, v: u64) {
+    witness.store(v, core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Build header 0 + the READ DMA EXT (0x25) command table — the
 /// ADR-0014 layout QEMU actually parses: FIS bytes 4-6 LBA 0-23,
 /// byte 7 device, bytes 8-10 LBA 24-47, byte 12 the sector count, and
@@ -294,6 +342,40 @@ pub(crate) fn ahci_step<const N: usize>(
                 },
             ],
         );
+        // P3-1: sector 0 through the SAME ring-0 exchange — the
+        // witnesses the ring-3 driver domain's own read must reproduce
+        // byte-for-byte (two independent paths, one disk).
+        if ahci_read_dma(&bus, clb, ctba, data, 0) {
+            let c0 = crate::memops::read_u64(data + 0x1C0);
+            let f8 = crate::memops::read_u64(data + 0x1F8);
+            let mut hc0 = [0u8; 18];
+            let mut hf8 = [0u8; 18];
+            record(&TRUTH.id_word0, u64::from(w0));
+            record(&TRUTH.id_serial, sn);
+            record(&TRUTH.sec0_c0, c0);
+            record(&TRUTH.sec0_f8, f8);
+            TRUTH
+                .captured
+                .store(1, core::sync::atomic::Ordering::SeqCst);
+            line(
+                out,
+                &[
+                    "[AHCI] witnesses captured for the ring-3 domain: IDENTIFY w0=",
+                    strutil::hex(u64::from(w0), &mut h),
+                    " serial=",
+                    strutil::hex(sn, &mut hs),
+                    " sector0 @0x1C0=",
+                    strutil::hex(c0, &mut hc0),
+                    " @0x1F8=",
+                    strutil::hex(f8, &mut hf8),
+                ],
+            );
+        } else {
+            line(
+                out,
+                &["[AHCI] the sector-0 witness read did not complete — the ring-3 domain path will skip (no truth)"],
+            );
+        }
         // The block layer's first slice rides the LIVE port: read-only
         // ext2 (superblock → root dir → hello.txt) via READ DMA.
         super::ext2::ext2_over_ahci(out, &bus, clb, ctba, fis, data);

@@ -36,7 +36,7 @@ STUB_OBJ=target/stub.o
 IMAGE=target/aegis-boot.elf
 
 echo "==> [0/4] building the ring-3 example blobs (rustc --emit=obj + objcopy)"
-for b in ring3-hello ring3-rogue ring3-edge ring3-preempt ring3-files ring3-init ring3-netd ring3-vblk ring3-rogue-drv ring3-exec-caller ring3-pkg-caller ring3-vnetd ring3-e1kdom ring3-sysstorm ring3-nvmed; do
+for b in ring3-hello ring3-rogue ring3-edge ring3-preempt ring3-files ring3-init ring3-netd ring3-vblk ring3-rogue-drv ring3-exec-caller ring3-pkg-caller ring3-vnetd ring3-e1kdom ring3-sysstorm ring3-nvmed ring3-ahcid; do
     rustc --edition 2021 --crate-type=lib --emit=obj \
           --target x86_64-unknown-none -O "examples/$b/src/lib.rs" \
           -o "target/$b.o"
@@ -347,6 +347,16 @@ case "${1:-}" in
       # ring-0 path's, the out-of-window probe refused and counted.
       "[NVMED] driver-domains=1"
       "[NVMED] read LBA 0 at CPL=3"
+      # P3-1 (ADR-0039): the THIRD migrated storage driver — the AHCI
+      # as a ring-3 driver domain: the port stop/reprogram/start cycle,
+      # IDENTIFY DEVICE and a READ DMA EXT of sector 0 all at CPL=3
+      # through the devreg channel (IOMMU mandatory), the disk
+      # witnesses byte-identical to the ring-0 path's reads, BOTH
+      # containment probes refused (the past-the-window one counted).
+      "[AHCID] driver-domains=1"
+      "[AHCID] read sector 0 at CPL=3"
+      "[AHCID] containment: region 1 (never registered) refused"
+      "[AHCID] domain torn down: channel, mapping, identity"
       "[KBD2] negotiated scancode set 2, ack="  # the real 0xF0/0x02 exchange
       "[EXT2] hello.txt (inode 12, 17 bytes): \"HELLO-AEGIS-EXT2.\" ← read-only ext2 over AHCI"  # the mount LIVE (ADR-0014: the stale FIS was three driver bugs)
       "[EXT2] /bin/hello: "  # K20 (P0-3): the gcc ELF read off the disk into the exec registry

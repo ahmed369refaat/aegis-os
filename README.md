@@ -94,9 +94,12 @@
    syscall surface it needs (the v1 Linux ABI lane) is live but far from complete.
 4. **SMP**: single CPU only; all driver domains are lane-green but the scheduler,
    the frame pool and the broker tables are single-CPU shapes.
-5. **NVMe and AHCI at ring 3**: the three NIC/disk driver migrations are done
-   (virtio-blk, virtio-net, e1000 — each a CPL=3 domain on its OWN rings); NVMe and
-   AHCI still run ring-0 proofs.
+5. **NVMe and AHCI at ring 3 — CLOSED**: the five driver migrations are done
+   (virtio-blk, virtio-net, e1000, NVMe since P2-2/ADR-0035, AHCI since
+   P3-1/ADR-0039 — each a CPL=3 domain on its OWN rings/pages, its read
+   byte-identical to the ring-0 path's). What still runs at ring 0 is the
+   kernel's OWN disk reads (the ext2/FAT32/exec-registry reads through
+   `ahci_read_dma`) — a ring-3 block server is the follow-up, not a driver gap.
 6. **aarch64 — the SECOND BOOT is live** (P1-4 complete): past the smoke,
    `examples/aarch64-boot` boots a real kernel on `-M virt,virtualization=on`
    — the EL2→EL1 drop, Rust-built translation tables + the MMU on (T0SZ=16,
