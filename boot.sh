@@ -203,6 +203,98 @@ if [ "${1:-}" = "--build-only" ]; then
   exit 0
 fi
 
+# ── P4-1 (ADR-0043): the bare-metal ISO lane ─────────────────────────
+# The REAL-HARDWARE boot path: SeaBIOS/GRUB -> El Torito -> multiboot
+# stub -> the 64-bit kernel — no QEMU -kernel anywhere. The GRUB image
+# is i386-pc-eltorito with an EMBEDDED early config (serial + search
+# for the kernel; the first drafts that relied on (cd0)/grub.cfg from
+# disk dropped to the grub> shell — the prefix could not be resolved
+# before the config could be read, the classic chicken-and-egg). The
+# toolchain is the durable local prefix (no root on the dev box):
+# tools/grub-root/{grub-mkimage,xorriso} + their libs.
+if [ "${1:-}" = "--iso" ] || [ "${1:-}" = "--verify-iso" ]; then
+  # The ramdisk module needs the SAME ext2 image the AHCI lanes use —
+  # the --iso branch runs BEFORE the disk-build section below, so it
+  # builds the disk here (idempotent: mkext2.py always regenerates).
+  python3 "$(dirname "$0")/scripts/mkext2.py"
+  python3 "$(dirname "$0")/scripts/check-pkgsrc-image.py"
+  GRUB_ROOT=/home/z/my-project/tools/grub-root
+  export LD_LIBRARY_PATH="$GRUB_ROOT/usr/lib/x86_64-linux-gnu"
+  ISO_TREE=target/iso
+  rm -rf "$ISO_TREE"
+  mkdir -p "$ISO_TREE/boot/grub"
+  cp "$IMAGE" "$ISO_TREE/boot/aegis.elf"
+  cp target/sdisk0.img "$ISO_TREE/boot/sdisk0.img"
+  cat > "$ISO_TREE/boot/grub/grub.cfg" <<'GRUBCFG'
+serial --unit=0 --speed=115200
+terminal_output serial console
+set timeout=1
+set default=0
+
+menuentry "AegisOS (bare-metal multiboot)" {
+    multiboot /boot/aegis.elf
+    module /boot/sdisk0.img
+    boot
+}
+GRUBCFG
+  cat > target/grub-early.cfg <<'EARLYCFG'
+serial --unit=0 --speed=115200
+terminal_input serial console
+terminal_output serial console
+search --file --set=root /boot/aegis.elf
+set prefix=($root)/boot/grub
+normal
+EARLYCFG
+  "$GRUB_ROOT/usr/bin/grub-mkimage" \
+      -d "$GRUB_ROOT/usr/lib/grub/i386-pc" -O i386-pc-eltorito \
+      -c target/grub-early.cfg -p '(cd)/boot/grub' \
+      -o target/grub-eltorito.img \
+      biosdisk iso9660 serial terminal multiboot normal configfile \
+      echo test sleep ls search
+  cp target/grub-eltorito.img "$ISO_TREE/boot/grub/eltorito.img"
+  cp "$GRUB_ROOT"/usr/lib/grub/i386-pc/*.mod "$ISO_TREE/boot/grub/" 2>/dev/null || true
+  cp "$GRUB_ROOT"/usr/lib/grub/i386-pc/*.lst "$ISO_TREE/boot/grub/" 2>/dev/null || true
+  "$GRUB_ROOT/usr/bin/xorriso" -as mkisofs -R -r -J -joliet-long \
+      -b boot/grub/eltorito.img -c boot/grub/boot.cat \
+      -no-emul-boot -boot-load-size 4 -boot-info-table \
+      -o target/aegis.iso "$ISO_TREE/" > /tmp/iso-build.log 2>&1
+  echo "iso: target/aegis.iso ($(stat -c%s target/aegis.iso) bytes)"
+  if [ "${1:-}" = "--iso" ]; then
+    exit 0
+  fi
+  # --verify-iso: boot the ISO through the REAL BIOS path (-cdrom, no
+  # -kernel) on the lean q35, default CPU model (NO -cpu max: the
+  # default qemu64 lacks RDRAND/RDSEED/SMEP/SMAP — exactly the
+  # population of machines this lane exists for; ADR-0043's #UD was
+  # found by it). Success = the kernel's own boot banner + the frame
+  # pool + the W^X proofs reaching the driver stack's PCI scan.
+  LOG=target/lane-logs/iso.log
+  mkdir -p target/lane-logs
+  timeout 240 /home/z/my-project/tools/qemu-system-x86_64 \
+      -M q35 -m 128M -cdrom target/aegis.iso -boot d \
+      -display none -serial stdio -no-reboot > "$LOG" 2>&1
+  ok=1
+  for m in "AEGIS-M1 x86_64 kernel booting" \
+           "multiboot ok" \
+           "frame pool" \
+           "image W\^X"; do
+    if ! grep -aq "$m" "$LOG"; then
+      echo "ISO VERIFY FAIL: $m missing"
+      ok=0
+    fi
+  done
+  if grep -aq "unexpected fault" "$LOG"; then
+    echo "ISO VERIFY FAIL: unexpected fault in the log"
+    ok=0
+  fi
+  if [ "$ok" = 1 ]; then
+    echo "BOOT VERIFY: PASS (bare-metal ISO path)"
+    exit 0
+  fi
+  echo "BOOT VERIFY: FAIL (see $LOG)"
+  exit 1
+fi
+
 # Lane selection (ADR-0013): `pc` is the M1/M2 acceptance machine;
 # `q35` adds the IOMMU + a virtio-blk disk (the driver-stack machine,
 # DMAR present); `q35-neg` is the same machine WITHOUT intel-iommu —
@@ -440,6 +532,17 @@ case "${1:-}" in
       "[KBD2] scancode decoded: byte 0x"  # the decoded key, keyboard-tagged, in the console-in ring
       "[KBD2] negotiated scancode set 2, ack=0x"  # the real 0xF0/0x02 protocol exchange
     )
+    ;;
+  --verify-smp)
+    MODE=verify
+    MACHINE_ARGS=(-machine q35 -cpu max -m 128M -smp 2
+                  -device intel-iommu,intremap=off
+                  -netdev user,id=n1
+                  -device e1000,netdev=n1
+                  -drive id=sd0,if=none,format=raw,file=target/sdisk0.img
+                  -device ahci,id=ahci0
+                  -device ide-hd,drive=sd0,bus=ahci0.0)
+    EXTRA_GREPS=("[SMP] AP 1 up at CPL 0")
     ;;
   --verify-gpu)
     # P3-3 (ADR-0041): the dedicated GPU lane — a lean q35 with the

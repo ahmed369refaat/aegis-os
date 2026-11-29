@@ -240,6 +240,15 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     // documented bounded retry, and the TSC for decorrelation. The
     // health counters are printed so a degenerate boot (dead sources)
     // is diagnosable from the log, not guessed at.
+    //
+    // P4-1 (ADR-0043): the entropy instructions are CPUID-GATED first.
+    // The first bare-metal ISO boot (GRUB, default qemu64 CPU) died at
+    // #UD rip=`rdseed` — the lane CPU (-cpu max) always had the bits,
+    // so the missing gate never fired there. A CPU older than ~2015
+    // (or any default-model VM) executes the bare instruction and
+    // faults. The words are read HERE, before the first mix, because
+    // the N4 SMEP/SMAP block at step 4 runs much later.
+    hw::set_entropy_gates(hw::cpuid1_ecx(), hw::cpuid7_ebx());
     {
         let mut sources = 0u64;
         if let Some(seed) = hw::rdseed64() {
@@ -1557,6 +1566,61 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     // right after the preemption proof it builds on. Also ungated:
     // the seam's verdict belongs on every lane.
     p2_1_sysstorm_step(&mut k, &mut pool, &mut out);
+
+    // ── P4-1b (ADR-0043): the RAMDISK root — the bare-metal module
+    //      path. GRUB loads the ext2 image as multiboot module 0 (the
+    //      ISO's grub.cfg `module /boot/sdisk0.img`); on the QEMU
+    //      -kernel lanes no module exists and this is a no-op (the
+    //      AHCI ext2 walk serves those instead). The module's
+    //      physical range is validated by the pure parser, then the
+    //      same policy-core ext2 walk runs over RAM: hello.txt, the
+    //      /bin/hello registry slot, and the /pkgsrc store — so the
+    //      K22 provisioning and the exec path stay LIVE on a machine
+    //      with no disk at all.
+    if multiboot::FLAG_MODS & flags != 0 {
+        let mods_count = memops::read_u32(info as u64 + 20);
+        let mods_addr = memops::read_u32(info as u64 + 24) as u64;
+        if mods_count > 0 {
+            // Module 0's descriptor: start/end/cmdline/pad.
+            let words = [
+                memops::read_u32(mods_addr),
+                memops::read_u32(mods_addr + 4),
+                0,
+                0,
+            ];
+            let mut s1 = [0u8; 20];
+            let mut s2 = [0u8; 20];
+            match multiboot::parse_mod(flags, mods_count, mods_addr, 0, words) {
+                Some(m) if m.inside(1024 * 1024, mi.top_of_low_mem()) => {
+                    line(
+                        &mut out,
+                        &[
+                            "[BOOT] multiboot module 0: ",
+                            strutil::dec(m.start, &mut s1),
+                            "..",
+                            strutil::dec(m.end, &mut s2),
+                            " (",
+                            strutil::dec(m.len(), &mut [0u8; 20]),
+                            " bytes) — the ramdisk root",
+                        ],
+                    );
+                    crate::drvstack::ext2::ext2_over_ramdisk(&mut out, m.start, m.len());
+                }
+                Some(_) => {
+                    line(
+                        &mut out,
+                        &["[BOOT] multiboot module 0 outside reported low RAM — ignoring"],
+                    );
+                }
+                None => {
+                    line(
+                        &mut out,
+                        &["[BOOT] multiboot module 0 failed the geometry checks — ignoring"],
+                    );
+                }
+            }
+        }
+    }
 
     // ── 14. driver stack (ADR-0013): ACPI/DMAR discovery (PR 0.3)
     //      and, when a DMAR exists, the VT-d bring-up + hardware

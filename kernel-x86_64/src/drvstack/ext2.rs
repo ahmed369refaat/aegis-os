@@ -725,3 +725,384 @@ pub(crate) fn ext2_over_ahci(
 // ── xHCI TRB machinery (item 12, second slice): event ring + the
 // No-Op command — the command-ring doorbell, CRCR advance, and the
 // completion event are exactly what device enumeration rides on ──
+
+// ── P4-1b (ADR-0043): the RAMDISK root — the bare-metal module path ──
+// On the ISO lane there is no AHCI disk (a real machine's CD boot has
+// none either): GRUB loads the ext2 image as a MULTIBOOT MODULE (the
+// initrd discipline — same file scripts/mkext2.py builds for the AHCI
+// lanes), kmain hands its [start,end) physical range here, and the
+// SAME policy-core parsers (part::, ext2::) run over the bytes in
+// RAM. No second implementation of any structure: only the transport
+// changed — `load` is a bounds-checked memcpy through the direct map
+// instead of an AHCI READ DMA. The markers carry [RD] so the lane
+// can grep the path that actually served it.
+
+/// Serve one 512-byte sector of the ramdisk at `lba` through the
+/// direct map (the module's physical range was validated at parse
+/// time: `start >= 1 MiB`, end >= start, both page-aligned by GRUB's
+/// own module contract — re-checked here per sector anyway).
+fn rd_load(disk_start: u64, disk_len: u64, lba: u64, sec: &mut [u8; 512]) -> bool {
+    let byte = lba.checked_mul(512);
+    let Some(byte) = byte else { return false };
+    let Some(end) = byte.checked_add(512) else { return false };
+    if end > disk_len {
+        return false;
+    }
+    for (i, b) in sec.iter_mut().enumerate() {
+        *b = crate::virtio::read_u8_pa(disk_start + byte + i as u64);
+    }
+    true
+}
+
+/// The ramdisk twin of `ext2_over_ahci`: same walk, memory transport.
+#[cfg(not(test))]
+pub(crate) fn ext2_over_ramdisk(
+    out: &mut dyn FnMut(&str),
+    disk_start: u64,
+    disk_len: u64,
+) {
+    if disk_len < 1024 {
+        line(out, &["[RD] module too small to carry a filesystem — skipping"]);
+        return;
+    }
+    let load = |lba: u64, sec: &mut [u8; 512]| rd_load(disk_start, disk_len, lba, sec);
+
+    // ── the partition layer: same GPT-first, raw fallback ──
+    let mut base = 0u64;
+    let mut sec = [0u8; 512];
+    if load(0, &mut sec) && aegis_os::part::is_protective_mbr(&sec) {
+        let mut hsec = [0u8; 512];
+        if load(1, &mut hsec) {
+            if let Ok(hdr) = aegis_os::part::parse_gpt_header(&hsec) {
+                let stored_crc = u32::from_le_bytes([hsec[88], hsec[89], hsec[90], hsec[91]]);
+                if load(hdr.entries_lba, &mut sec) {
+                    if let Ok(gpt) = aegis_os::part::parse_gpt_entries(&sec, &hdr, stored_crc) {
+                        if gpt.count >= 1 {
+                            let p = gpt.parts[0].expect("count checked");
+                            base = p.first_lba;
+                            line(
+                                out,
+                                &[
+                                    "[RD] GPT partition 1 '",
+                                    p.name_str(),
+                                    "' — ext2 mounts at the partition base",
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        line(out, &["[RD] no GPT on this module — ext2 at LBA 0 (raw fallback)"]);
+    }
+
+    // Superblock.
+    if !load(base + 2, &mut sec) {
+        line(out, &["[RD] superblock read failed — refusing"]);
+        return;
+    }
+    let sb = match aegis_os::ext2::Superblock::parse(&sec) {
+        Ok(sb) => sb,
+        Err(e) => {
+            line(
+                out,
+                &[
+                    "[RD] superblock refused by the policy core — refusing: ",
+                    err_name(&e),
+                ],
+            );
+            return;
+        }
+    };
+    line(out, &["[RD] ext2 superblock ok (magic 0xef53)"]);
+    // Group descriptor → inode table.
+    if !load(base + 4, &mut sec) {
+        line(out, &["[RD] group-descriptor read failed — refusing"]);
+        return;
+    }
+    let itable = u32::from_le_bytes([sec[8], sec[9], sec[10], sec[11]]);
+    let root_byte = match sb.inode_byte(itable, aegis_os::ext2::ROOT_INO) {
+        Ok(b) => b,
+        Err(e) => {
+            line(
+                out,
+                &["[RD] root-inode geometry refused — refusing: ", err_name(&e)],
+            );
+            return;
+        }
+    };
+    if !load(base + root_byte / 512, &mut sec) {
+        line(out, &["[RD] root-inode read failed — refusing"]);
+        return;
+    }
+    let root = match aegis_os::ext2::Inode::parse(&sec, (root_byte % 512) as usize, sb.inode_size) {
+        Ok(i) => i,
+        Err(e) => {
+            line(
+                out,
+                &["[RD] root-inode parse refused — refusing: ", err_name(&e)],
+            );
+            return;
+        }
+    };
+    if !root.is_dir() {
+        line(out, &["[RD] root is not a directory — refusing"]);
+        return;
+    }
+    if root.block0 >= sb.blocks_count || !load(base + u64::from(root.block0) * 2, &mut sec) {
+        line(out, &["[RD] root-dir read failed — refusing"]);
+        return;
+    }
+    // hello.txt: the ADR-0014 acceptance file.
+    let hello_ino = match aegis_os::ext2::find_dirent(&sec, root.size, b"hello.txt") {
+        Ok(Some(ino)) => ino,
+        _ => {
+            line(out, &["[RD] hello.txt not found — skipping the read"]);
+            return;
+        }
+    };
+    let f_byte = match sb.inode_byte(itable, hello_ino) {
+        Ok(b) => b,
+        Err(_) => {
+            line(out, &["[RD] hello-inode geometry refused — skipping"]);
+            return;
+        }
+    };
+    if !load(base + f_byte / 512, &mut sec) {
+        line(out, &["[RD] hello-inode read failed — skipping"]);
+        return;
+    }
+    let fnode = match aegis_os::ext2::Inode::parse(&sec, (f_byte % 512) as usize, sb.inode_size) {
+        Ok(i) => i,
+        Err(_) => {
+            line(out, &["[RD] hello-inode parse refused — skipping"]);
+            return;
+        }
+    };
+    if fnode.block0 >= sb.blocks_count || !load(base + u64::from(fnode.block0) * 2, &mut sec) {
+        line(out, &["[RD] hello data read failed — skipping"]);
+        return;
+    }
+    let n = u64::from(fnode.size).min(24);
+    let mut content = [0u8; 24];
+    for i in 0..n {
+        let b = sec[i as usize];
+        content[i as usize] = if (0x20..0x7F).contains(&b) { b } else { b'.' };
+    }
+    line(
+        out,
+        &[
+            "[RD] hello.txt: \"",
+            core::str::from_utf8(&content[..n as usize]).unwrap_or("?"),
+            "\" ← read-only ext2 over the MULTIBOOT MODULE",
+        ],
+    );
+
+    // ── /bin/hello → the exec registry's disk slot ──
+    // The root-dir block must be RE-READ here: `sec` currently holds
+    // hello.txt's INODE sector (the shared-buffer rule the pkgsrc walk
+    // below follows too).
+    if root.block0 >= sb.blocks_count || !load(base + u64::from(root.block0) * 2, &mut sec) {
+        line(out, &["[RD] root-dir re-read failed — skipping the registry load"]);
+        return;
+    }
+    let elf_ino = match aegis_os::ext2::find_dirent(&sec, root.size, b"hello") {
+        Ok(Some(ino)) if ino != hello_ino => ino,
+        _ => {
+            line(out, &["[RD] /bin/hello not found — skipping the registry load"]);
+            return;
+        }
+    };
+    let h_byte = match sb.inode_byte(itable, elf_ino) {
+        Ok(b) => b,
+        Err(_) => {
+            line(out, &["[RD] /bin/hello inode geometry refused — skipping"]);
+            return;
+        }
+    };
+    if !load(base + h_byte / 512, &mut sec) {
+        line(out, &["[RD] /bin/hello inode read failed — skipping"]);
+        return;
+    }
+    let hnode = match aegis_os::ext2::Inode::parse(&sec, (h_byte % 512) as usize, sb.inode_size) {
+        Ok(i) => i,
+        Err(_) => {
+            line(out, &["[RD] /bin/hello parse refused — skipping"]);
+            return;
+        }
+    };
+    let hsize = hnode.size as usize;
+    if hsize == 0 || hsize > crate::exec_registry::DISK_IMAGE_MAX {
+        line(out, &["[RD] /bin/hello size outside the slot's bounds — skipping"]);
+        return;
+    }
+    let blocks_needed = hsize.div_ceil(1024);
+    if blocks_needed > 12 {
+        line(out, &["[RD] /bin/hello needs an indirect chain — refusing"]);
+        return;
+    }
+    let mut image = [0u8; crate::exec_registry::DISK_IMAGE_MAX];
+    let mut off = 0usize;
+    'outer: for b in hnode.direct.iter().take(blocks_needed) {
+        let lba = base + u64::from(*b) * 2;
+        if *b >= sb.blocks_count || !load(lba, &mut sec) {
+            line(out, &["[RD] /bin/hello data read failed — refusing"]);
+            return;
+        }
+        let take1 = 512.min(hsize - off);
+        image[off..off + take1].copy_from_slice(&sec[..take1]);
+        off += take1;
+        if off >= hsize {
+            continue 'outer;
+        }
+        if !load(lba + 1, &mut sec) {
+            line(out, &["[RD] /bin/hello second-half read failed — refusing"]);
+            return;
+        }
+        let take2 = 512.min(hsize - off);
+        image[off..off + take2].copy_from_slice(&sec[..take2]);
+        off += take2;
+    }
+    if off != hsize {
+        line(out, &["[RD] /bin/hello short read — refusing"]);
+        return;
+    }
+    if !crate::exec_registry::register_disk_image(&image[..hsize]) {
+        line(out, &["[RD] registry refused the image — skipping"]);
+        return;
+    }
+    line(
+        out,
+        &[
+            "[RD] /bin/hello: ",
+            strutil::dec(hsize as u64, &mut [0u8; 20]),
+            "-byte gcc ELF read off the MODULE → the exec registry's disk slot",
+        ],
+    );
+
+    // ── /pkgsrc → the store (the K22 provisioning) ──
+    // Re-read the root-dir block AGAIN: `sec` holds /bin/hello's data
+    // at this point (the shared-buffer rule, third application).
+    if root.block0 >= sb.blocks_count || !load(base + u64::from(root.block0) * 2, &mut sec) {
+        line(out, &["[RD] root-dir re-read (pkgsrc) failed — skipping the repo source"]);
+        return;
+    }
+    let pkg_ino = match aegis_os::ext2::dir_lookup(&root, &sec, sb.blocks_count, b"pkgsrc") {
+        Ok(Some(ino)) => ino,
+        _ => {
+            line(out, &["[RD] no /pkgsrc directory on this module — skipping the repo source"]);
+            return;
+        }
+    };
+    let p_byte = match sb.inode_byte(itable, pkg_ino) {
+        Ok(b) => b,
+        Err(_) => {
+            line(out, &["[RD] pkgsrc inode geometry refused — skipping"]);
+            return;
+        }
+    };
+    if !load(base + p_byte / 512, &mut sec) {
+        line(out, &["[RD] pkgsrc inode read failed — skipping"]);
+        return;
+    }
+    let pkgdir = match aegis_os::ext2::Inode::parse(&sec, (p_byte % 512) as usize, sb.inode_size) {
+        Ok(i) => i,
+        Err(_) => {
+            line(out, &["[RD] pkgsrc parse refused — skipping"]);
+            return;
+        }
+    };
+    if !pkgdir.is_dir() {
+        line(out, &["[RD] pkgsrc is not a directory — skipping"]);
+        return;
+    }
+    for (idx, name) in crate::pkgsrc::FILE_ORDER.iter().enumerate() {
+        if pkgdir.block0 >= sb.blocks_count || !load(base + u64::from(pkgdir.block0) * 2, &mut sec)
+        {
+            line(out, &["[RD] pkgsrc directory re-read failed — skipping"]);
+            return;
+        }
+        let ino = match aegis_os::ext2::dir_lookup(&pkgdir, &sec, sb.blocks_count, name.as_bytes())
+        {
+            Ok(Some(ino)) => ino,
+            _ => {
+                line(out, &["[RD] ", name, ": not found in /pkgsrc — skipping"]);
+                continue;
+            }
+        };
+        let f_byte = match sb.inode_byte(itable, ino) {
+            Ok(b) => b,
+            Err(_) => {
+                line(out, &["[RD] ", name, ": inode geometry refused — skipping"]);
+                continue;
+            }
+        };
+        if !load(base + f_byte / 512, &mut sec) {
+            line(out, &["[RD] ", name, ": inode read failed — skipping"]);
+            continue;
+        }
+        let fnode = match aegis_os::ext2::Inode::parse(&sec, (f_byte % 512) as usize, sb.inode_size)
+        {
+            Ok(i) => i,
+            Err(_) => {
+                line(out, &["[RD] ", name, ": inode parse refused — skipping"]);
+                continue;
+            }
+        };
+        let fsize = fnode.size as usize;
+        if fsize == 0 || fsize > crate::pkgsrc::SLOT_MAX {
+            line(out, &["[RD] ", name, ": size outside the slot's bounds — skipping"]);
+            continue;
+        }
+        let blocks_needed = fsize.div_ceil(1024);
+        if blocks_needed > 12 {
+            line(out, &["[RD] ", name, ": needs an indirect chain — refusing"]);
+            continue;
+        }
+        let mut off = 0usize;
+        let mut read_ok = true;
+        for b in fnode.direct.iter().take(blocks_needed) {
+            let lba = base + u64::from(*b) * 2;
+            if *b >= sb.blocks_count || !load(lba, &mut sec) {
+                read_ok = false;
+                break;
+            }
+            let take1 = 512.min(fsize - off);
+            image[off..off + take1].copy_from_slice(&sec[..take1]);
+            off += take1;
+            if off >= fsize {
+                continue;
+            }
+            if !load(lba + 1, &mut sec) {
+                read_ok = false;
+                break;
+            }
+            let take2 = 512.min(fsize - off);
+            image[off..off + take2].copy_from_slice(&sec[..take2]);
+            off += take2;
+        }
+        if !read_ok || off != fsize {
+            line(out, &["[RD] ", name, ": data read failed or short — skipping"]);
+            continue;
+        }
+        if !crate::pkgsrc::install(idx, &image[..fsize]) {
+            line(out, &["[RD] ", name, ": the store refused the install — skipping"]);
+            continue;
+        }
+        line(
+            out,
+            &[
+                "[RD] ",
+                name,
+                ": ",
+                strutil::dec(fsize as u64, &mut [0u8; 20]),
+                " bytes installed into the repo store",
+            ],
+        );
+    }
+    line(
+        out,
+        &["[RD] ramdisk provisioning complete — the bare-metal root served from the module"],
+    );
+}

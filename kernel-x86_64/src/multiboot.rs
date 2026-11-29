@@ -55,6 +55,86 @@ pub fn parse(flags: u32, mem_lower: u32, mem_upper: u32) -> MemInfo {
     }
 }
 
+/// P4-1b (ADR-0043): the multiboot v1 MODULE list — GRUB's initrd.
+///
+/// With FLAG_MODS set, the info struct's words at +20/+24 hold
+/// mods_count and mods_addr (physical). Each module is one 16-byte
+/// descriptor: mod_start (u32), mod_end (u32), cmdline (u32),
+/// pad (u32). GRUB page-aligns modules (the stub's MB_FLAGS asks it
+/// to) and leaves them in low RAM — the same region the direct map
+/// already reaches. Everything here is PURE over the raw words kmain
+/// reads; the geometry checks are the discipline the rest of this
+/// file already follows (nothing trusts the loader beyond what is
+/// validated).
+pub const FLAG_MODS: u32 = 1 << 3;
+
+/// One parsed module descriptor (start/end are PHYSICAL addresses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModInfo {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl ModInfo {
+    /// The module's byte length (checked: end < start decays to 0 —
+    /// a hostile descriptor claims nothing).
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether the module lies fully inside `[lo, hi)` — the caller's
+    /// RAM bounds (e.g. below the frame pool, above 1 MiB).
+    #[must_use]
+    pub fn inside(&self, lo: u64, hi: u64) -> bool {
+        self.start >= lo
+            && self
+                .end
+                .checked_add(1)
+                .is_some_and(|e| e <= hi)
+    }
+}
+
+/// Parse module `idx` out of a mods array whose raw words kmain read
+/// (4 words per descriptor, in order start/end/cmdline/pad). Returns
+/// None when the flag is clear, the index is out of range, or the
+/// words fail the geometry checks — same refusal discipline as
+/// `MemInfo::contains`.
+#[must_use]
+pub fn parse_mod(flags: u32, mods_count: u32, _mods_addr: u64, idx: usize, words: [u32; 4]) -> Option<ModInfo> {
+    if flags & FLAG_MODS == 0 {
+        return None;
+    }
+    if idx >= usize::try_from(mods_count).unwrap_or(usize::MAX) {
+        return None;
+    }
+    let m = ModInfo {
+        start: u64::from(words[0]),
+        end: u64::from(words[1]),
+    };
+    // A module that wraps or sits below the 1 MiB line is not RAM the
+    // kernel may read: refuse it wholesale (GRUB's own contract keeps
+    // modules above the loader's load base, but hostile or exotic
+    // loaders get no trust).
+    if m.end < m.start || m.start < 1024 * 1024 {
+        return None;
+    }
+    Some(m)
+}
+
+/// How many words of the mods array to read for `count` modules
+/// (each descriptor is 4 words). Bounded by the same count kmain
+/// will iterate — the caller allocates the scratch.
+#[must_use]
+pub fn mods_words(count: u32) -> usize {
+    4 * usize::try_from(count).unwrap_or(usize::MAX / 4).min(16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +193,70 @@ mod tests {
             "base+len must not wrap into 'fits'"
         );
         assert!(!mi.contains(u64::MAX - 100, 4096));
+    }
+
+    // ── P4-1b: the module list ─────────────────────────────────────
+
+    #[test]
+    fn parse_mod_requires_the_flag() {
+        // Words that WOULD parse — but the flag is clear.
+        assert!(parse_mod(0, 1, 0x10000, 0, [0x200000, 0x300000, 0, 0]).is_none());
+        // Set among others: fine.
+        assert!(parse_mod(FLAG_MODS | 1, 1, 0x10000, 0, [0x200000, 0x300000, 0, 0]).is_some());
+    }
+
+    #[test]
+    fn parse_mod_bounds_the_index() {
+        let f = FLAG_MODS;
+        assert!(parse_mod(f, 2, 0x10000, 0, [0x200000, 0x300000, 0, 0]).is_some());
+        assert!(parse_mod(f, 2, 0x10000, 1, [0x300000, 0x400000, 0, 0]).is_some());
+        assert!(parse_mod(f, 2, 0x10000, 2, [0, 0, 0, 0]).is_none(), "out of range");
+        // A huge count cannot panic the usize conversion.
+        assert!(parse_mod(f, u32::MAX, 0x10000, 5, [0x200000, 0x300000, 0, 0]).is_some());
+    }
+
+    #[test]
+    fn parse_mod_refuses_wrap_and_low_memory() {
+        let f = FLAG_MODS;
+        // end < start: hostile wrap.
+        assert!(parse_mod(f, 1, 0, 0, [0x300000, 0x200000, 0, 0]).is_none());
+        // Below the 1 MiB line (loader/kernel area — not module RAM).
+        assert!(parse_mod(f, 1, 0, 0, [0x80000, 0x90000, 0, 0]).is_none());
+        // Empty module (start == end, above 1 MiB): parses, len 0.
+        let m = parse_mod(f, 1, 0, 0, [0x200000, 0x200000, 0, 0]).unwrap();
+        assert_eq!(m.len(), 0);
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn mod_len_and_inside_are_checked() {
+        let m = ModInfo {
+            start: 0x200000,
+            end: 0x300000,
+        };
+        assert_eq!(m.len(), 0x100000);
+        assert!(!m.is_empty());
+        // Fully inside a generous window.
+        assert!(m.inside(0x100000, 0x8000000));
+        // Outside on either side.
+        assert!(!m.inside(0x250000, 0x8000000), "start below lo");
+        assert!(!m.inside(0x100000, 0x280000), "end above hi");
+        // end = u64::MAX itself: end+1 overflows, checked_add yields
+        // None, and the module is refused instead of wrapping inside.
+        let mw = ModInfo { start: 0x200000, end: u64::MAX };
+        assert!(!mw.inside(0x100000, u64::MAX), "end+1 would wrap");
+        // A normal end+1 == hi is still inside.
+        let m2 = ModInfo { start: 0x200000, end: 0x2FFFFF };
+        assert!(m2.inside(0x100000, 0x300000), "end+1 == hi is inside");
+    }
+
+    #[test]
+    fn mods_words_scales_with_count_and_caps_at_sixteen() {
+        assert_eq!(mods_words(0), 0);
+        assert_eq!(mods_words(1), 4);
+        assert_eq!(mods_words(3), 12);
+        // The scratch is capped at 16 descriptors worth of words.
+        assert_eq!(mods_words(99), 64);
+        assert_eq!(mods_words(u32::MAX), 64, "no panic on a hostile count");
     }
 }

@@ -420,7 +420,35 @@ pub fn mwait(eax: u64, ecx: u64) {
 ///
 /// SAFETY: no memory or register side effects beyond RAX and the
 /// carry flag (both declared).
+/// Set once at boot from CPUID.01H:ECX bit 30 — the RDRAND gate. The
+/// bare instruction is #UD on any CPU (or QEMU default) that lacks the
+/// feature; the first bare-metal ISO boot faulted exactly here
+/// (rip = the `rdseed` under kmain's entropy step, vector 6, ADR-0043).
+/// Read atomically per call: no ordering requirement beyond visibility.
+static RDRAND_GATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Set once at boot from CPUID.07H:EBX bit 18 — the RDSEED gate, same
+/// discipline as RDRAND's.
+static RDSEED_GATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Latch the entropy-instruction gates from the CPUID words (call once,
+/// early in kmain before the first pool mix). Pure latching of already
+/// decoded bits — the same pattern as `set_smap_active`.
+pub fn set_entropy_gates(leaf1_ecx: u64, leaf7_ebx: u64) {
+    RDRAND_GATE.store(
+        crate::arch::features::has_rdrand(leaf1_ecx),
+        core::sync::atomic::Ordering::SeqCst,
+    );
+    RDSEED_GATE.store(
+        crate::arch::features::has_rdseed(leaf7_ebx),
+        core::sync::atomic::Ordering::SeqCst,
+    );
+}
+
 pub fn rdrand64() -> Option<u64> {
+    if !RDRAND_GATE.load(core::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
     let v: u64;
     let ok: u8;
     // SAFETY: the ISA-defined retry-able primitive; the carry flag
@@ -442,6 +470,9 @@ pub fn rdrand64() -> Option<u64> {
 ///
 /// SAFETY: as `rdrand64`.
 pub fn rdseed64() -> Option<u64> {
+    if !RDSEED_GATE.load(core::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
     let v: u64;
     let ok: u8;
     // SAFETY: as rdrand64 — the carry flag gates RAX via `setc`.
@@ -455,7 +486,7 @@ pub fn rdseed64() -> Option<u64> {
     }
 }
 
-/// One hlt (ADR-0023: the guarded idle state's sleep — interrupts are
+/// One `hlt` (ADR-0023: the guarded idle state's sleep — interrupts are
 /// ON around it; the tick that wakes it runs the handler's idle
 /// carve-out). The caller guarantees the quiescent state: single CPU,
 /// nothing runnable, IF managed around the call.
@@ -463,6 +494,14 @@ pub fn rdseed64() -> Option<u64> {
 /// SAFETY: a bare hlt; no memory access, no side effects.
 pub fn hlt_once() {
     unsafe { asm!("hlt") }
+}
+
+/// One `pause` hint (P4-2/ADR-0044: the SMP wait loops — a spinning
+/// CPU yields its port/HT resources to its sibling; harmless on any
+/// CPU, including single-core ones).
+pub fn pause_once() {
+    // SAFETY: a hint instruction; no memory or register effects.
+    unsafe { asm!("pause") }
 }
 
 /// Halt forever (interrupts disabled). Never returns.

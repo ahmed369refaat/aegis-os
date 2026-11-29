@@ -301,7 +301,16 @@ mod load {
             (*core::ptr::addr_of_mut!(TSS)).rsp[0] = top;
         }
     }
+
+    /// The GDT's physical address (P4-2/ADR-0044: the SMP trampoline
+    /// patches its GDTR record with it — the AP shares the BSP's GDT
+    /// read-only for the first slice).
+    pub fn gdt_pa() -> u64 {
+        // SAFETY: a plain read of the value `load()` wrote once at
+        // bring-up; never rewritten afterwards.
+        unsafe { (*core::ptr::addr_of!(GDTR)).base }
+    }
 }
 
 #[cfg(not(test))]
-pub use load::{load, rsp0, set_rsp0};
+pub use load::{gdt_pa, load, rsp0, set_rsp0};

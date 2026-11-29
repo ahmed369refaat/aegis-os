@@ -22,6 +22,8 @@ pub mod image_map;
 pub mod ioapic;
 pub mod ist_policy;
 pub mod lapic;
+#[cfg(not(test))]
+pub mod smp;
 pub mod pwr;
 pub mod vtd;
 

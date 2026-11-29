@@ -92,7 +92,7 @@
    (direct blocks only) — a bigger userland program than the netcat client needs it.
 3. **A hosted libc (musl)**: the gcc userland is freestanding `-nostdlib`, and the
    syscall surface it needs (the v1 Linux ABI lane) is live but far from complete.
-4. **SMP**: single CPU only; all driver domains are lane-green but the scheduler, — the honest verdict is ADR-0042: x86 stays BSP-only; the aarch64 P2-4 bring-up (ADR-0037) is the model and the x86 INIT-SIPI-SIPI / trampoline / per-CPU design is written there, not coded.
+4. **SMP — the x86 bring-up is CLOSED (P4-2, ADR-0044)**: the INIT-SIPI-SIPI sequence through the LAPIC ICR wakes the second CPU through a 16→32→64-bit trampoline (its own page tables + an in-page GDT copy) into Rust — `[SMP] AP 1 up at CPL 0 … the trampoline reached Rust` on the `-smp 2` lane, with the FULL verify marker set green on the two-CPU machine. The scheduler, the frame pool and the driver steps stay BSP-only (the `&mut` shapes untouched): the AP parks after proving itself alive; per-CPU PML4/IDT/timer and run-queue sharing are the next slice. The aarch64 P2-4 bring-up (ADR-0037) remains the model.
    the frame pool and the broker tables are single-CPU shapes.
 5. **NVMe and AHCI at ring 3 — CLOSED**: the five driver migrations are done Audio (ADR-0040) and GPU (virtio-gpu, ADR-0041) are closed too — the GPU domain's own image is on the host's scanout, checked pixel by pixel; Wi-Fi cannot be proved on QEMU (ADR-0042).
    (virtio-blk, virtio-net, e1000, NVMe since P2-2/ADR-0035, AHCI since
@@ -136,6 +136,10 @@ xHCI + the USB keyboard, the GFX console, the RTC).
 ./boot.sh --verify-q35-noiommu   # q35 with the IOMMU off (the SMAP/NXE quirks differ)
 ./boot.sh --verify-persist  # TWO boots, one disk: boot 1 writes persist.txt, boot 2 reads it back
 ./boot.sh --verify-shell    # PID 1 + the TTY + the shell's ls/exec round-trip
+./boot.sh --verify-smp      # TWO CPUs: the AP woken through the trampoline, alive in Rust (-smp 2)
+./boot.sh --iso             # build the BARE-METAL boot CD (target/aegis.iso — burn to CD/USB as-is)
+./boot.sh --verify-iso      # ...and boot it the real way: SeaBIOS -> GRUB -> El Torito (no -kernel),
+                            #    on the DEFAULT CPU model, with the ext2 root as a GRUB module
 
 cargo test                       # 470 policy-core tests
 cargo test -p aegis-kernel       # 320 host tests: boot + arch/mm/gate/ring-3/sysabi/file-ABI/elf/netdata/ext2 encodings

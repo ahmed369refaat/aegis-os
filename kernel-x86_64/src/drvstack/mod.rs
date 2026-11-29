@@ -18,13 +18,13 @@ use aegis_os::dmar::{self, Dmar, DmarStruct};
 #[cfg(test)]
 pub(crate) mod testharness;
 
-mod acpi;
+pub(crate) mod acpi;
 mod ahci;
 mod ahcidom;
 mod broker;
 pub(crate) mod console;
 mod e1k;
-mod ext2;
+pub(crate) mod ext2;
 mod fat32;
 mod gpudom;
 mod hdadom;
@@ -201,6 +201,48 @@ pub fn driver_stack_step<const N: usize>(
                 xhci::xhci_step(k, pool, out, &mut broker, &inv);
                 xhci::xhci_cmdring_step(k, pool, out, &mut broker, &inv);
                 let madt_view = acpi::acpi_hpet_step(out, dir_pa);
+                // P4-2 (ADR-0044): the x86 AP bring-up — the
+                // INIT-SIPI-SIPI sequence, the 16-bit trampoline at
+                // 0x8000, the AP's own stack from the pool, and the
+                // alive-block readback. On a single-CPU MADT this is
+                // a LOUD no-op line; on -smp 2 the second CPU comes
+                // up and parks (the scheduler stays BSP-only this
+                // slice — the honest scope line in the ADR).
+                {
+                    // 8 frames: [0..3] the trampoline's own page
+                    // tables (PML4/PDPT/PD + one spare), [4..8] the
+                    // AP's 16-KiB stack (the pool's scrub gives clean
+                    // pages; no guard page this slice — the AP runs a
+                    // handful of instructions then parks).
+                    let mut ap_frames = [0u64; 8];
+                    let mut got = 0usize;
+                    for slot in ap_frames.iter_mut() {
+                        if let Ok(pa) = pool.alloc_for(&mut k.frames, 48) {
+                            *slot = pa;
+                            got += 1;
+                        }
+                    }
+                    if got == 8 {
+                        let top = ap_frames[7] + 4096;
+                        // Map-read through the direct map to prove
+                        // the top word is writable before the AP
+                        // trusts it.
+                        crate::memops::write_u32(ap_frames[7] + 4096 - 4, 0x5A5A_5A5A);
+                        crate::arch::smp::smp_step(
+                            out,
+                            madt_view.as_ref(),
+                            ap_frames[0],
+                            ap_frames[1],
+                            ap_frames[2],
+                            top,
+                        );
+                    } else {
+                        line(
+                            out,
+                            &["[SMP] AP frames unavailable — bring-up skipped"],
+                        );
+                    }
+                }
                 irq::irq_step(out, madt_view.as_ref());
                 wdt::wdt_step(out, &inv);
                 legacy::gfx_step(out, &inv);
