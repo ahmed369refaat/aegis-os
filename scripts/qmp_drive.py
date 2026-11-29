@@ -59,6 +59,36 @@ if MODE == "ps2":
     sys.exit(0)
 
 
+# P3-3 (ADR-0041): the GPU lane — the ring-3 domain tears down after
+# its TRANSFER + FLUSH and the device keeps showing the image; dump the
+# scanout of the NAMED device after the teardown marker.
+if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+    if not wait_marker("[GPUD] domain torn down"):
+        sys.exit("kernel never tore the GPU domain down")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(60)
+    s.connect(SOCK)
+    f = s.makefile("rwb")
+    f.readline()  # greeting
+    f.write(json.dumps({"execute": "qmp_capabilities"}).encode() + b"\n")
+    f.flush()
+    f.readline()
+    time.sleep(0.5)
+    f.write(
+        json.dumps(
+            {
+                "execute": "screendump",
+                "arguments": {"filename": "/tmp/screen-gpu.ppm", "device": "gpud"},
+            }
+        ).encode()
+        + b"\n"
+    )
+    f.flush()
+    print("qmp-drive: gpu screendump:", f.readline().strip()[:120], flush=True)
+    s.close()
+    sys.exit(0)
+
+
 # The pattern is drawn BEFORE the keyboard arms; capture the screen
 # as soon as the GFX marker appears (the kernel keeps running, but
 # QEMU can exit quickly at the end of the boot — grab it early).

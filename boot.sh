@@ -36,7 +36,7 @@ STUB_OBJ=target/stub.o
 IMAGE=target/aegis-boot.elf
 
 echo "==> [0/4] building the ring-3 example blobs (rustc --emit=obj + objcopy)"
-for b in ring3-hello ring3-rogue ring3-edge ring3-preempt ring3-files ring3-init ring3-netd ring3-vblk ring3-rogue-drv ring3-exec-caller ring3-pkg-caller ring3-vnetd ring3-e1kdom ring3-sysstorm ring3-nvmed ring3-ahcid; do
+for b in ring3-hello ring3-rogue ring3-edge ring3-preempt ring3-files ring3-init ring3-netd ring3-vblk ring3-rogue-drv ring3-exec-caller ring3-pkg-caller ring3-vnetd ring3-e1kdom ring3-sysstorm ring3-nvmed ring3-ahcid ring3-hdad ring3-gpud; do
     rustc --edition 2021 --crate-type=lib --emit=obj \
           --target x86_64-unknown-none -O "examples/$b/src/lib.rs" \
           -o "target/$b.o"
@@ -248,6 +248,13 @@ case "${1:-}" in
                   -device usb-kbd
                   -device usb-storage,drive=usb0
                   -vga std
+                  # P3-2 (ADR-0040): the Intel HD Audio controller + the
+                  # duplex codec, its output voice on the `wav` audiodev —
+                  # the HOST half of the audio proof (the file the
+                  # codec's timer fills is checked after the boot).
+                  -audiodev wav,id=snd0,out.frequency=48000,path=target/hda-proof.wav
+                  -device ich9-intel-hda
+                  -device hda-duplex,audiodev=snd0
                   -qmp unix:/tmp/qmp.sock,server,nowait
                   -drive id=vd0,if=none,format=raw,file=target/vdisk0.img
                   -device pcie-root-port,id=rp0,bus=pcie.0
@@ -357,6 +364,16 @@ case "${1:-}" in
       "[AHCID] read sector 0 at CPL=3"
       "[AHCID] containment: region 1 (never registered) refused"
       "[AHCID] domain torn down: channel, mapping, identity"
+      # P3-2 (ADR-0040): the FIRST audio driver — Intel HD Audio as a
+      # ring-3 driver domain (there was no ring-0 path): the controller
+      # reset, the codec walk over CORB/RIRB, the DAC bound to stream 4
+      # and the output DMA engine all at CPL=3 through the devreg
+      # channel (IOMMU mandatory), the engine's LPIB wraps witnessed,
+      # the WAV the host heard checked below (scripts/check_wav.py).
+      "[HDAD] driver-domains=1"
+      "[HDAD] the DMA engine moved the data: LPIB wrapped"
+      "[HDAD] containment: region 1 refused, offset 0x4000 (one past the window) refused AND counted"
+      "[HDAD] domain torn down: channel, mapping, identity"
       "[KBD2] negotiated scancode set 2, ack="  # the real 0xF0/0x02 exchange
       "[EXT2] hello.txt (inode 12, 17 bytes): \"HELLO-AEGIS-EXT2.\" ← read-only ext2 over AHCI"  # the mount LIVE (ADR-0014: the stale FIS was three driver bugs)
       "[EXT2] /bin/hello: "  # K20 (P0-3): the gcc ELF read off the disk into the exec registry
@@ -410,6 +427,58 @@ case "${1:-}" in
       "[KBD] i8042 self-test passed (0x55)"
       "[KBD2] scancode decoded: byte 0x"  # the decoded key, keyboard-tagged, in the console-in ring
       "[KBD2] negotiated scancode set 2, ack=0x"  # the real 0xF0/0x02 protocol exchange
+    )
+    ;;
+  --verify-gpu)
+    # P3-3 (ADR-0041): the dedicated GPU lane — a lean q35 with the
+    # IOMMU (the domain path is mandatory-IOMMU), the fixture disk the
+    # COMMON verify block reads, and virtio-gpu-pci (modern only, the
+    # platform IOMMU) with a QMP socket: after the domain tears down,
+    # scripts/qmp_drive.py (mode "gpu") dumps the scanout the device
+    # still shows and scripts/check_gpu.py compares every pixel with
+    # the formula the domain filled its four pages with.
+    MODE=verify
+    MACHINE_ARGS=(-machine q35 -cpu max -m 128M
+                  -device intel-iommu,intremap=off
+                  # K23: the repo fixture's disk (the K22 [PKG] greps
+                  # run on this lane too — the common verify block).
+                  -drive id=sd0,if=none,format=raw,file=target/sdisk0.img
+                  -device ide-hd,drive=sd0,bus=ide.0
+                  -device virtio-gpu-pci,id=gpud,disable-legacy=on,iommu_platform=on
+                  -qmp unix:/tmp/qmp.sock,server,nowait)
+    EXTRA_GREPS=(
+      "[PCI ] claim: virtio-gpu → dom"  # the device's OWN IOMMU domain (ADR-0018)
+      "[GPUD] driver-domains=1"
+      "[GPUD] the host shows it"
+      "[GPUD] containment: region 4 refused"
+      "[GPUD] domain torn down: channel, mapping, identity"
+    )
+    ;;
+  --verify-audio)
+    # P3-2 (ADR-0040): the dedicated AUDIO lane — a lean q35 with the
+    # IOMMU (the domain path is mandatory-IOMMU), the fixture disk the
+    # COMMON verify block reads, and the Intel HD Audio controller +
+    # the duplex codec. The codec's output voice is the `wav` audiodev:
+    # QEMU writes what the codec PULLED out of the ring-3 domain's own
+    # pages into target/hda-proof.wav, and scripts/check_wav.py (run
+    # after the boot) compares it with the exact sample pattern the
+    # domain placed there — the third, host-side witness.
+    MODE=verify
+    MACHINE_ARGS=(-machine q35 -cpu max -m 128M
+                  -device intel-iommu,intremap=off
+                  # K23: the repo fixture's disk (the K22 [PKG] greps
+                  # run on this lane too — the common verify block).
+                  -drive id=sd0,if=none,format=raw,file=target/sdisk0.img
+                  -device ide-hd,drive=sd0,bus=ide.0
+                  -audiodev wav,id=snd0,out.frequency=48000,path=target/hda-proof.wav
+                  -device ich9-intel-hda
+                  -device hda-duplex,audiodev=snd0)
+    EXTRA_GREPS=(
+      "[PCI ] claim: hda → dom"  # the controller's OWN IOMMU domain (ADR-0018)
+      "[HDAD] driver-domains=1"
+      "[HDAD] the DMA engine moved the data: LPIB wrapped"
+      "[HDAD] containment: region 1 refused, offset 0x4000 (one past the window) refused AND counted"
+      "[HDAD] domain torn down: channel, mapping, identity"
     )
     ;;
   --verify-q35-noiommu)
@@ -612,6 +681,12 @@ if [ "$MODE" = "verify" ]; then
     --verify-q35-ir)
       echo "==> [4/4] booting in QEMU (TCG, q35 + intel-iommu intremap=on) — ADR-0019: MSI-X through the IRTE"
       ;;
+    --verify-gpu)
+      echo "==> [4/4] booting in QEMU (TCG, q35 + intel-iommu + virtio-gpu-pci) — P3-3/ADR-0041: the ring-3 GPU domain + the scanout the host dumps"
+      ;;
+    --verify-audio)
+      echo "==> [4/4] booting in QEMU (TCG, q35 + intel-iommu + ich9-intel-hda) — P3-2/ADR-0040: the ring-3 audio domain + the WAV the host heard"
+      ;;
     --verify-q35-noiommu)
       echo "==> [4/4] booting in QEMU (TCG, q35, NO iommu) — M1/M2 markers + the fail-closed absent proof"
       ;;
@@ -655,6 +730,10 @@ if [ "$MODE" = "verify" ]; then
   # stack even starts, and q35 + intel-iommu under TCG on a loaded
   # dev box ran past 240s without reaching [PCI ] — the lane was
   # red on the GPT marker since round 6, so the regression hid.
+  # virtio-gpu-pci is a loadable module of the QEMU build: tell the
+  # binary where its modules live (the toolchain's lib dir).
+  export QEMU_MODULE_DIR="${LD_LIBRARY_PATH%%:*}/qemu"
+  [ -d "$QEMU_MODULE_DIR" ] || export QEMU_MODULE_DIR=/home/z/my-project/tools/qemu-root/usr/lib/x86_64-linux-gnu/qemu
   QEMU_TIMEOUT=60
   if [ "${1:-}" = "--verify-q35" ]; then
     QEMU_TIMEOUT=600
@@ -674,6 +753,26 @@ if [ "$MODE" = "verify" ]; then
   # injected there — the IOAPIC proof belongs to the base lane).
   if [ "${1:-}" = "--verify-q35-ir" ]; then
     QEMU_TIMEOUT=600
+  fi
+  # The GPU lane: the whole kmain (the syscall audit) before the driver
+  # phase, then the domain's seven commands and the teardown; the QMP
+  # driver dumps the scanout after the teardown marker.
+  if [ "${1:-}" = "--verify-gpu" ]; then
+    QEMU_TIMEOUT=300
+    rm -f /tmp/qmp.sock /tmp/screen-gpu.ppm
+    touch "$LOG"
+    (python3 "$(dirname "$0")/scripts/qmp_drive.py" "$LOG" gpu >/tmp/qmp-drive.log 2>&1 &)
+  fi
+  # The audio lane: the same kernel image (the whole kmain), the
+  # domain's ~170 ms of streaming and the teardown; 300s is the ps2
+  # lane's budget plus headroom for the codec's timer under load.
+  if [ "${1:-}" = "--verify-audio" ]; then
+    QEMU_TIMEOUT=300
+  fi
+  # P3-2: the WAV is written by the PREVIOUS run's QEMU if it is left
+  # in place — reset it so a stale file can never pass the host check.
+  if [ "${1:-}" = "--verify-audio" ] || [ "${1:-}" = "--verify-q35" ]; then
+    rm -f target/hda-proof.wav
   fi
   # The persist lane runs the full M3 suite + the driver stack + the
   # two-boot proof under TCG with the IOMMU on — same budget as q35.
@@ -1047,6 +1146,16 @@ grep -qF "(virtio-blk) → dom" "$LOG" || { echo "VERIFY FAIL: the virtio-blk cl
     }
     if [ ! -s target/console.out ] || ! grep -q "AEGIS-VIRTIO-CONSOLE-ROUNDTRIP" target/console.out; then
       echo "VERIFY FAIL: the console round trip never reached the host file"
+      ok=0
+    fi
+  fi
+  # P3-2 (ADR-0040): the audio proof's HOST half — the WAV the codec's
+  # output voice wrote must carry exactly the sample pattern the
+  # ring-3 domain placed in its two DMA pages (the sizes are patched
+  # when QEMU closes the voice, so the check runs after the boot).
+  if [ "${1:-}" = "--verify-audio" ] || [ "${1:-}" = "--verify-q35" ]; then
+    if ! python3 "$(dirname "$0")/scripts/check_wav.py" target/hda-proof.wav; then
+      echo "VERIFY FAIL: the WAV the host heard does not match the domain's sample pattern"
       ok=0
     fi
   fi

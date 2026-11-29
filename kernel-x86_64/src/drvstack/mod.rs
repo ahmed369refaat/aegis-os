@@ -26,6 +26,8 @@ pub(crate) mod console;
 mod e1k;
 mod ext2;
 mod fat32;
+mod gpudom;
+mod hdadom;
 pub(crate) mod irq;
 pub(crate) mod kbd;
 mod legacy;
@@ -186,6 +188,13 @@ pub fn driver_stack_step<const N: usize>(
                 // domain stops the port and reprograms it onto its OWN
                 // page at CPL=3).
                 ahcidom::ahcidom_step(k, pool, out, &mut broker, &inv);
+                // P3-2 (ADR-0040): the first AUDIO driver — the Intel
+                // HDA (ich9) as a ring-3 domain, written at ring 3 from
+                // the start (no ring-0 HDA path exists). The codec's
+                // answers + the engine's LPIB wraps are its witnesses;
+                // the host checks the WAV QEMU wrote (the audio lane).
+                hdadom::hdadom_step(k, pool, out, &mut broker, &inv);
+                gpudom::gpudom_step(k, pool, out, &mut broker, &inv);
                 // Phase 6 S5: the M3 exit criterion — files that survive
                 // the reboot (after the AHCI file demos, its own disk).
                 persist::persist_step(k, pool, out, &mut broker, &mut inv, &mut domains, &dmar);

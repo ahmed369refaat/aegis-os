@@ -435,9 +435,14 @@ pub(crate) fn pci_step(
         }
     }
 
-    // The claim gates for AHCI (Intel, class 01xx) and xHCI (Red
-    // Hat qemu-xhci, class 0Cxx).
-    for (vendor, class_hi, label) in [(0x8086u16, 0x01u8, "ahci"), (0x1B36u16, 0x0Cu8, "xhci")] {
+    // The claim gates for AHCI (Intel, class 01xx), xHCI (Red Hat
+    // qemu-xhci, class 0Cxx) and the Intel HDA (ich9, class 04xx —
+    // P3-2's ring-3 audio domain).
+    for (vendor, class_hi, label) in [
+        (0x8086u16, 0x01u8, "ahci"),
+        (0x1B36u16, 0x0Cu8, "xhci"),
+        (0x8086u16, 0x04u8, "hda"),
+    ] {
         if let Some(dev) = inv.find_by(vendor, class_hi) {
             let rmrr = dmar.rmrr_covers(0, dev.bus, dev.dev, dev.func);
             match pci::check_claim(dev, broker.verdict(), rmrr) {
@@ -516,6 +521,7 @@ pub(crate) fn pci_step(
         (3u16, "virtio-console"),
         (4u16, "virtio-rng"),
         (5u16, "virtio-balloon"),
+        (16u16, "virtio-gpu"),
     ] {
         if let Some(dev) = inv.devices[..inv.count]
             .iter()
