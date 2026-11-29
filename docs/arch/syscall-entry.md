@@ -123,3 +123,20 @@ reaches it before a single argument register is examined — the same
 order `Kernel::dispatch` enforces for kernel-resident domains.
 Everything else (copy validation, execution, audit) happens strictly
 after the decision.
+
+## P2-1 (ADR-0034): the invariant, restated
+
+- A tick whose frame says CPL0 is legal in exactly four shapes — stale drop, delivery keep,
+  entry-window keep, idle keep (`arch::fault_class::classify_cpl0_tick`). Every other shape is
+  `KernelBug` and halts loudly.
+- The entry-window tick (`rip` inside [LSTAR, the captured post-sanitize instruction]) is KEPT
+  on IST6: no switch, no user-stack write. There is no `pause_ticks` anywhere any more.
+- Interrupts 32..=112 and 255 are on IST6 by the single host-tested table
+  `arch::ist_policy::ist_for`.
+- Every parked image re-enters user mode by `sysretq` today; the `iretq` branch keyed on
+  `ParkedContext::frame_parked` is dormant (the RCX/R11 handover defect is OPEN — ADR-0034 §8).
+- A child exit arriving at chain depth 0 with a live parent settles through
+  `sched::park::exit_resume` (mailbox, scheduler, parent wake) and then, from SYS_EXIT's arm on
+  the syscall stack, starts the dispatcher so the parent's wait4 consumes the entry; the CPL3
+  fault branch's `fault_exit_resume` does the settle only — never a dispatcher on the IST6
+  stack.

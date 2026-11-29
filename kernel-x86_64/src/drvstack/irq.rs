@@ -281,7 +281,7 @@ pub(crate) fn ir_setup_step<const N: usize>(
 #[cfg(not(test))]
 fn spin_window_for(vector: u8, budget_tsc: u64) -> bool {
     use crate::irq;
-    crate::sched::preempt::pause_ticks();
+    crate::sched::preempt::open_delivery();
     irq::clear_last_delivered();
     crate::hw::sti();
     let deadline = crate::hw::read_tsc() + budget_tsc;
@@ -297,7 +297,7 @@ fn spin_window_for(vector: u8, budget_tsc: u64) -> bool {
         }
     }
     crate::hw::cli();
-    crate::sched::preempt::resume_ticks();
+    crate::sched::preempt::close_delivery();
     delivered
 }
 

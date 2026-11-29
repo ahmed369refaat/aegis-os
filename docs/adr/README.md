@@ -40,3 +40,4 @@ it does not merge.
 | [0019](0019-interrupt-broker-msix-irte.md) | The interrupt chain: broker-owned vectors, IOAPIC, MSI/MSI-X, VT-d IRTE, the delivery window, and the platform slice (FADT power, TSC calibration, entropy, GPT) | Accepted (review round 6 — host-proven + lane markers; the IR lane ships this round, proven in CI) |
 | [0020](0020-multi-bus-pci-ecam.md) | Multi-bus PCI: the ECAM config seam + the recursive bridge walk, lifting the bus-0-only refusal | Accepted (review round 6) |
 | [0021](0021-ring3-syscall-surface.md) | The ring-3 syscall surface: the marshaling seam and the gate/execute split | Accepted (round J — the file family live, the eighth boot run) |
+| [0034](0034-syscall-entry-tick-seam-closed.md) | The syscall-entry tick seam, closed: every interrupt on IST6, the four kept CPL0 tick shapes, delivery windows unmasked, flat-level child exits settled and dispatched — no pause_ticks | Accepted (P2-1) |

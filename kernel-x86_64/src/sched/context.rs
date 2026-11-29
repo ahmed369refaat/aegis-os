@@ -246,6 +246,21 @@ pub struct ParkedContext {
     pub rsp: u64,
     /// The user stack selector (the CPL3 iret tail, word 2).
     pub ss: u64,
+    /// ADR-0034: how this image was parked. A fresh or syscall-boundary
+    /// image enters by `sysretq` (its RCX/R11 slots hold the SYSCALL
+    /// ABI pair: rcx = user rip, r11 = user rflags — exactly what
+    /// SYSRET loads them with). An image parked IN THE MIDDLE of user
+    /// code by the tick path carries the interrupt frame's real
+    /// RCX/R11, and an `iretq` entry restores every GPR from the
+    /// image. DORMANT today (`park_from_frame` sets it false): the
+    /// tick path's own resume (`unpark_into_frame` → the frame's
+    /// iretq) is the proven route for frame-parked runs, and the
+    /// parked handover's SYSRET price — ADR-0012's register
+    /// discipline — stays a NAMED, OPEN defect rather than a silently
+    /// changed entry. Arming the branch needs the image's RCX/R11
+    /// slots proven to carry the user's values on every handover path
+    /// first (see `enter_ring3_parked`).
+    pub frame_parked: bool,
 }
 
 impl ParkedContext {
@@ -259,7 +274,17 @@ impl ParkedContext {
             rflags: ctx.rflags,
             rsp: ctx.rsp,
             ss: ctx.ss,
+            // A fresh image enters by sysretq (the flag's doc).
+            frame_parked: false,
         }
+    }
+
+    /// ADR-0034: does this image need the `iretq` entry (a
+    /// frame-parked image whose RCX/R11 slots are the user's own
+    /// registers, not the SYSRET ABI pair)?
+    #[must_use]
+    pub const fn needs_iretq(&self) -> bool {
+        self.frame_parked
     }
 }
 
@@ -376,9 +401,23 @@ mod tests {
         use core::mem::{offset_of, size_of};
         assert_eq!(offset_of!(ParkedContext, gprs), 0);
         assert_eq!(offset_of!(ParkedContext, rip), 15 * 8, "asm reads 120");
+        assert_eq!(offset_of!(ParkedContext, cs), 16 * 8, "asm reads 128");
         assert_eq!(offset_of!(ParkedContext, rflags), 17 * 8, "asm reads 136");
         assert_eq!(offset_of!(ParkedContext, rsp), 18 * 8, "asm reads 144");
-        assert_eq!(size_of::<ParkedContext>(), 20 * 8);
+        assert_eq!(offset_of!(ParkedContext, ss), 19 * 8, "asm reads 152");
+        // ADR-0034: the parking flag the iretq branch keys on, and the
+        // grown size — both pinned here so the asm's literal 160 and
+        // the struct cannot drift apart.
+        assert_eq!(
+            offset_of!(ParkedContext, frame_parked),
+            20 * 8,
+            "asm reads 160"
+        );
+        assert_eq!(size_of::<ParkedContext>(), 21 * 8);
+        // The iretq branch's two SYSRET-destroyed loads: r11 (gprs[4],
+        // slot 32) and rcx (gprs[12], slot 96).
+        assert_eq!(offset_of!(ParkedContext, gprs) + 4 * 8, 32, "r11 slot");
+        assert_eq!(offset_of!(ParkedContext, gprs) + 12 * 8, 96, "rcx slot");
         // The gprs array and the frame's 15 GPR fields are layout-identical.
         assert_eq!(
             core::mem::offset_of!(ExceptionFrame, vector),
@@ -397,6 +436,18 @@ mod tests {
         assert_eq!(pc.cs & 3, 3);
         assert_eq!(pc.ss & 3, 3);
         assert_eq!(pc.rflags, USER_RFLAGS);
+    }
+
+    /// ADR-0034: a fresh image is a sysretq image — the parking flag
+    /// names the (dormant) iretq entry unambiguously.
+    #[test]
+    fn a_fresh_image_enters_by_sysret_a_frame_parked_image_flags_iretq() {
+        let uc = UserContext::new(0x40_0000, 0x40_9000);
+        let mut pc = ParkedContext::from_user_context(&uc);
+        assert!(!pc.frame_parked);
+        assert!(!pc.needs_iretq());
+        pc.frame_parked = true;
+        assert!(pc.needs_iretq());
     }
 
     /// gpr_at/set_gpr_at must agree with the frame field order exactly —
@@ -461,6 +512,7 @@ mod entry {
     use super::{ExitKind, ParkedContext, UserContext, UserRun};
     use crate::arch::frame::ExceptionFrame;
     use core::arch::naked_asm;
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     /// Where `enter_ring3` parked the kernel's resume point (RSP holding
     /// its return address). Written once per launch, consumed once per
@@ -528,6 +580,35 @@ mod entry {
     /// module where the CGU dedup is proven.
     static mut PARK_CHAINS: [Option<ResumeChain>; 8] = [None; 8];
     static mut PARK_CHAIN_DEPTH: usize = 0;
+
+    /// ADR-0034: handover-kind counters — how many parked images the
+    /// handover paths entered by `sysretq` (fresh / syscall-boundary
+    /// images) versus `iretq` (frame-parked images; the branch is
+    /// dormant today, so the count stays 0 while the seam exists).
+    /// Atomics like the preemptor's counters — no unsafe blocks, the
+    /// single-CPU contract makes SeqCst a formality.
+    static HANDOVER_SYSRET: AtomicU64 = AtomicU64::new(0);
+    static HANDOVER_IRETQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Note one handover's entry kind (the storm diagnostics read the
+    /// pair back through `handover_resume_counts`).
+    fn note_handover(ctx: &ParkedContext) {
+        if ctx.needs_iretq() {
+            HANDOVER_IRETQ.fetch_add(1, Ordering::SeqCst);
+        } else {
+            HANDOVER_SYSRET.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The handover-kind counts, `(iretq, sysretq)` (kmain's storm
+    /// result line prints them).
+    #[must_use]
+    pub fn handover_resume_counts() -> (u64, u64) {
+        (
+            HANDOVER_IRETQ.load(Ordering::SeqCst),
+            HANDOVER_SYSRET.load(Ordering::SeqCst),
+        )
+    }
 
     /// Save the current chain as the nested dispatcher's outer point.
     ///
@@ -867,6 +948,13 @@ mod entry {
             rflags: frame.rflags,
             rsp: 0,
             ss: 0,
+            // DORMANT (ADR-0034 §8): the frame-parked image re-enters
+            // through THIS frame's iretq (the preemptor's
+            // unpark_into_frame), not through the parked entry — the
+            // sysretq entry and its RCX/R11 price stay the documented
+            // behavior for handovers. Arm only with a lane-proven
+            // RCX/R11 witness (see the struct's doc).
+            frame_parked: false,
         };
         for (i, gpr) in ctx.gprs.iter_mut().enumerate() {
             *gpr = super::gpr_at(frame, i);
@@ -1078,7 +1166,14 @@ mod entry {
     /// The interrupt-frame switch (the tick path) preserves every
     /// register; only this handover path costs the SYSCALL-ABI pair,
     /// the same two registers every syscall already clobbers.
+    /// ADR-0034 keeps this defect OPEN and named (§8): the `iretq`
+    /// branch keyed on `frame_parked` in `enter_ring3_parked` is the
+    /// seam for the fix; it is dormant until the image's RCX/R11 slots
+    /// are proven to carry the user's values on every handover path.
     pub fn resume_parked(ctx: &ParkedContext) {
+        // ADR-0034: count the handover kind (sysretq today; the iretq
+        // branch is dormant) for the storm's diagnostics.
+        note_handover(ctx);
         // SAFETY: writes the shared park slots once per excursion
         // (single CPU, single excursion — see PARK_*'s doc), then
         // tail-jumps to the naked parked entry. The label is reached
@@ -1129,12 +1224,23 @@ mod entry {
     #[unsafe(naked)]
     pub extern "C" fn enter_ring3_parked(ctx: &ParkedContext) {
         naked_asm!(
-            // rdi = ctx. Load the SYSRET carriers and the user stack
-            // first (they live outside the gprs array), then every GPR;
-            // rdi itself last. gprs: r15(0) r14(8) r13(16) r12(24)
-            // r11(32) r10(40) r9(48) r8(56) rbp(64) rdi(72) rsi(80)
-            // rdx(88) rcx(96) rbx(104) rax(112); rip(120) rflags(136)
-            // rsp(144).
+            // rdi = ctx. ADR-0034: branch on the parking flag (offset
+            // 160). Zero — a fresh or syscall-boundary image, whose
+            // RCX/R11 slots hold the SYSRET ABI pair — takes the proven
+            // SYSRET path. Nonzero — a frame-parked image, whose
+            // RCX/R11 are the user's own registers — takes the iretq
+            // tail at label 3 below. DORMANT today (park_from_frame
+            // sets the flag false); the branch and the tail are the
+            // seam for the RCX/R11 handover fix, pinned by the offsets
+            // host test.
+            "cmpb $0, 160(%rdi)",
+            "jne 3f",
+            // ── the SYSRET path (the proven entry) ──
+            // Load the SYSRET carriers and the user stack first (they
+            // live outside the gprs array), then every GPR; rdi itself
+            // last. gprs: r15(0) r14(8) r13(16) r12(24) r11(32) r10(40)
+            // r9(48) r8(56) rbp(64) rdi(72) rsi(80) rdx(88) rcx(96)
+            // rbx(104) rax(112); rip(120) rflags(136) rsp(144).
             "movq 120(%rdi), %rcx", // rip → RCX (SYSRET target)
             "movq 136(%rdi), %r11", // rflags → R11 (SYSRET restores)
             "movq 144(%rdi), %rsp", // user rsp
@@ -1152,7 +1258,36 @@ mod entry {
             "movq 112(%rdi), %rax",
             "movq 72(%rdi), %rdi", // user rdi — the pointer's last use
             "swapgs",              // GS ← user / KERNEL_GS_BASE ← percpu
-            "sysretq",             // CPL=3, IF from R11
+            "sysretq",             // CPL=3, IF from R11 — no mid-switch
+            // ── the iretq path (ADR-0034 §8, DORMANT) ──
+            // Build the CPL3 iret tail (the CPU pops rip, cs, rflags,
+            // rsp, ss — pushed in reverse), then load every GPR from
+            // the image: RCX (slot 96) and R11 (slot 32) are the two
+            // SYSRET would destroy, restored here like every other
+            // GPR; rdi last as the pointer's final use.
+            "3:",
+            "pushq 152(%rdi)", // ss   (the CPL3 tail, word 2)
+            "pushq 144(%rdi)", // rsp  (the CPL3 tail, word 1)
+            "pushq 136(%rdi)", // rflags
+            "pushq 128(%rdi)", // cs
+            "pushq 120(%rdi)", // rip
+            "movq 0(%rdi), %r15",
+            "movq 8(%rdi), %r14",
+            "movq 16(%rdi), %r13",
+            "movq 24(%rdi), %r12",
+            "movq 32(%rdi), %r11",
+            "movq 40(%rdi), %r10",
+            "movq 48(%rdi), %r9",
+            "movq 56(%rdi), %r8",
+            "movq 64(%rdi), %rbp",
+            "movq 80(%rdi), %rsi",
+            "movq 88(%rdi), %rdx",
+            "movq 96(%rdi), %rcx",
+            "movq 104(%rdi), %rbx",
+            "movq 112(%rdi), %rax",
+            "movq 72(%rdi), %rdi", // user rdi — the pointer's last use
+            "swapgs",              // GS ← user / KERNEL_GS_BASE ← percpu
+            "iretq",               // CPL=3, every GPR the program's own
             options(att_syntax),
         );
     }
@@ -1170,8 +1305,8 @@ pub use entry::{
 
 #[cfg(not(test))]
 pub use entry::{
-    active, active_domain, active_exit, begin, current, enter_ring3, enter_ring3_parked, is_parked,
-    kernel_mut, launch, note_live_fault, park_from_frame, parked_count, parked_rip,
-    patch_parked_rax, record_fault, resume_kernel, resume_parked, saved_rip, saved_rsp, set_kernel,
-    stash_parked, take, take_parked, try_take, unpark_into_frame,
+    active, active_domain, active_exit, begin, current, enter_ring3, enter_ring3_parked,
+    handover_resume_counts, is_parked, kernel_mut, launch, note_live_fault, park_from_frame,
+    parked_count, parked_rip, patch_parked_rax, record_fault, resume_kernel, resume_parked,
+    saved_rip, saved_rsp, set_kernel, stash_parked, take, take_parked, try_take, unpark_into_frame,
 };

@@ -20,6 +20,7 @@ pub mod idt;
 #[cfg(not(test))]
 pub mod image_map;
 pub mod ioapic;
+pub mod ist_policy;
 pub mod lapic;
 pub mod pwr;
 pub mod vtd;

@@ -302,3 +302,5 @@ many 10 ms boots — and must distinguish BUILD changes from BOOT
 nondeterminism before claiming any reproduction (round X's central
 mistake: its "3/3" was per-BUILD determinism misread as per-boot
 randomness).
+
+_Updated 2026-11-29 (ADR-0034): the syscall-entry tick seam is closed — every interrupt on IST6, the four kept CPL0 tick shapes, no pause_ticks; the flat-level child-exit race is settled and dispatched (`park::exit_resume`). The RCX/R11 loss at the parked handover stays OPEN (ADR-0034 §8).

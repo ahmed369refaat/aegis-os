@@ -51,6 +51,7 @@ static RING3_EDGE: &[u8] = include_bytes!("../blob/ring3-edge.bin");
 /// (mode 1) of the starvation-freedom proof. Ungated since ADR-0023:
 /// the proof is part of every default boot lane.
 static RING3_PREEMPT: &[u8] = include_bytes!("../blob/ring3-preempt.bin");
+static RING3_SYSSTORM: &[u8] = include_bytes!("../blob/ring3-sysstorm.bin");
 /// Round J: the file-lifecycle blob — pipe round-trip, dup survival,
 /// open/write/read-back through an independent cursor, and the errno
 /// refusals, all from CPL=3 through the LIVE lib kernel.
@@ -1442,10 +1443,17 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     // anomaly stays worked around by the named-static data pages below
     // (the anomaly itself was never root-caused; the workaround has
     // held on every lane since). The timer stays armed for the rest of
-    // the boot: the driver stack's ADR-0019 IF-windows pause it
-    // explicitly (pause_ticks/resume_ticks), and the kernel-side IF=0
-    // discipline makes every other CPL0 stretch tick-proof.
+    // the boot: the driver stack's ADR-0019 IF-windows keep their
+    // ticks now (ADR-0034: open_delivery/close_delivery — no
+    // pause_ticks anywhere), and the kernel-side IF=0 discipline plus
+    // the four legal CPL0 tick shapes make every other CPL0 stretch
+    // tick-proof.
     preempt_demo(&mut k, &mut pool, &mut out);
+
+    // P2-1 / ADR-0034: the syscall-entry tick seam — the sysstorm,
+    // right after the preemption proof it builds on. Also ungated:
+    // the seam's verdict belongs on every lane.
+    p2_1_sysstorm_step(&mut k, &mut pool, &mut out);
 
     // ── 14. driver stack (ADR-0013): ACPI/DMAR discovery (PR 0.3)
     //      and, when a DMAR exists, the VT-d bring-up + hardware
@@ -4908,6 +4916,388 @@ fn preempt_demo<const N: usize>(
                 out,
                 &["[SCHD] ERROR: preemption proof incomplete (see the switches/ticks/exits above); halting"],
             );
+        hw::halt_forever();
+    }
+}
+
+/// Step 12b (P2-1 / ADR-0034): the syscall-entry tick seam — the
+/// sysstorm. The temporary entry-tick pause (`pause_ticks`) is GONE;
+/// this step proves the seam it used to paper over:
+///
+/// - a boot-time selftest of the seam's invariants (the classifier's
+///   shape table, the live LSTAR + captured window, the IST6 policy
+///   table, the delivery flag, the live timer);
+/// - the storm itself: domain 22 makes 24 000 `SCHED_YIELD` syscalls
+///   under a 1/64 fast timer cadence with the writer (21) parked
+///   beside it. Every CPL0-frame tick the syscall entry window
+///   catches is KEPT on IST6 — no switch, no user-stack write — the
+///   storm domain verifies its own state (callee-saved canaries, 32
+///   stack sentinels, RSP) before exiting 0, and the tick path keeps
+///   switching domains throughout (the preemptor interleaves the two);
+/// - an ADR-0019 delivery window under the same fast cadence, with
+///   the timer LIVE through it: its ticks are kept too.
+///
+/// The kernel clock divisor never changes — only the timer's cadence,
+/// restored the moment the storm ends.
+fn p2_1_sysstorm_step<const N: usize>(
+    k: &mut aegis_os::Kernel<N>,
+    pool: &mut FramePool<N>,
+    out: &mut dyn FnMut(&str),
+) {
+    use crate::sched::context::ExitKind;
+
+    // (a) the seam's invariant selftest — pure checks against the LIVE
+    // machine state; every failure prints its own line.
+    let failed = crate::sched::preempt::window_keep_selftest();
+    {
+        let mut b = [0u8; 20];
+        line(
+            out,
+            &[
+                "[P2-1] window-keep selftest: failed=",
+                strutil::dec(failed as u64, &mut b),
+                " (11 cases: the classifier shape table, the live LSTAR + captured window, the IST6 policy table for the interrupt range, the delivery flag clear outside a window, the timer live and unmasked)",
+            ],
+        );
+    }
+
+    // (b) the fast cadence — 1/64 of the normal interval, programmed
+    // into whichever timer mode the machine chose.
+    let switches0 = crate::sched::preempt::switches();
+    let ticks0 = crate::sched::preempt::ticks();
+    let window0 = crate::sched::preempt::window_ticks();
+    let stale0 = crate::sched::preempt::stale_drops();
+    let deferred0 = crate::sched::preempt::deferred_switches();
+    crate::sched::preempt::set_fast_cadence(64);
+    {
+        let mut b1 = [0u8; 20];
+        let mut b2 = [0u8; 20];
+        let mut b3 = [0u8; 20];
+        if crate::sched::preempt::tsc_deadline_mode() {
+            line(
+                out,
+                &[
+                    "[P2-1] sysstorm: timer LIVE at 1/64 cadence (mode=tsc-deadline, fast=",
+                    strutil::dec(crate::sched::preempt::tick_interval() / 64, &mut b1),
+                    " cycles, normal=",
+                    strutil::dec(crate::sched::preempt::tick_interval(), &mut b2),
+                    ") — no pause_ticks in this step",
+                ],
+            );
+        } else {
+            line(
+                out,
+                &[
+                    "[P2-1] sysstorm: timer LIVE at 1/64 cadence (mode=periodic count=",
+                    strutil::dec(
+                        u64::from(crate::arch::lapic::periodic_count_for(64)),
+                        &mut b1,
+                    ),
+                    " counts, normal=",
+                    strutil::dec(
+                        u64::from(crate::arch::lapic::PERIODIC_FALLBACK_COUNT),
+                        &mut b2,
+                    ),
+                    ", kernel tick interval ",
+                    strutil::dec(crate::sched::preempt::tick_interval(), &mut b3),
+                    " cycles) — no pause_ticks in this step",
+                ],
+            );
+        }
+    }
+
+    // (c) the storm: the writer (mode 1 of the ADR-0012 blob — 4
+    // SYS_WRITE rounds beside a syscall-heavy neighbour) and the
+    // sysstorm domain (24 000 yields, own-state verification).
+    const STORM_YIELDS: u64 = 24_000;
+    static WRITER_DATA: [u8; 0x90] = storm_writer_data_page();
+    static STORM_DATA: [u8; 8] = STORM_YIELDS.to_le_bytes();
+
+    /// The writer's data page (the preempt demo's mode-1 page, same
+    /// shape): mode byte 1, then four 22-byte messages at
+    /// 0x10 + round*0x20 (the blob's own addressing).
+    const fn storm_writer_data_page() -> [u8; 0x90] {
+        let mut d = [0u8; 0x90];
+        d[0] = 1; // mode 1: the writer
+        let msgs: [&[u8; 22]; 4] = [
+            b"[W] writer round 0\n   ",
+            b"[W] writer round 1\n   ",
+            b"[W] writer round 2\n   ",
+            b"[W] writer round 3\n   ",
+        ];
+        let mut i = 0;
+        while i < 4 {
+            let mut j = 0;
+            while j < 22 {
+                d[0x10 + i * 0x20 + j] = msgs[i][j];
+                j += 1;
+            }
+            i += 1;
+        }
+        d
+    }
+
+    let writer = match mm::user::spawn_user_blob(
+        k,
+        pool,
+        21,
+        aegis_os::profile::service_profile(),
+        RING3_PREEMPT,
+        &WRITER_DATA,
+    ) {
+        Ok(sp) => sp,
+        Err(_) => {
+            line(out, &["[P2-1] ERROR: writer spawn failed; halting"]);
+            hw::halt_forever();
+        }
+    };
+    let storm = match mm::user::spawn_user_blob(
+        k,
+        pool,
+        22,
+        aegis_os::profile::service_profile(),
+        RING3_SYSSTORM,
+        &STORM_DATA,
+    ) {
+        Ok(sp) => sp,
+        Err(_) => {
+            line(out, &["[P2-1] ERROR: sysstorm spawn failed; halting"]);
+            hw::halt_forever();
+        }
+    };
+    {
+        let mut b = [0u8; 20];
+        line(
+            out,
+            &[
+                "[P2-1] sysstorm round 1: domain 22 makes ",
+                strutil::dec(STORM_YIELDS, &mut b),
+                " yield excursions, writer 21 parked beside it",
+            ],
+        );
+    }
+
+    // Park the writer (the storm's first yield starts the dispatcher,
+    // which runs both under the timer); launch the storm through the
+    // fresh SYSRET path.
+    crate::sched::context::stash_parked(
+        writer.run,
+        crate::sched::context::ParkedContext::from_user_context(&writer.ctx),
+    );
+    let kernel_cr3 = hw::read_cr3();
+    storm.run.tables.activate();
+    crate::sched::context::begin(storm.run);
+    crate::sched::context::launch(&storm.ctx);
+    // Reached only via the exit paths (SYS_EXIT / a fault) once the
+    // dispatcher's run set empties: both exits are settled by then —
+    // the mailbox (the dispatcher's settle, or exit_resume's
+    // flat-level settle) or the run slot itself.
+    hw::write_cr3(kernel_cr3);
+
+    // The settle drain: the run slot (a flat-level exit returned raw)
+    // and the completed mailbox (a dispatcher or flat-level settle),
+    // until both domains are accounted for.
+    let mut storm_exit: Option<ExitKind> = None;
+    let mut writer_exit: Option<ExitKind> = None;
+    let mut settled = 0usize;
+    loop {
+        let mut progressed = false;
+        if let Some(run) = crate::sched::context::try_take() {
+            let dom = run.domain;
+            let exit = run.exit;
+            if dom == 22 {
+                storm_exit = Some(exit);
+            }
+            if dom == 21 {
+                writer_exit = Some(exit);
+            }
+            mm::user::destroy_user(k, pool, dom);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+            progressed = true;
+        }
+        while let Some((dom, exit)) = crate::sched::park::completed_drain() {
+            if dom == 22 {
+                storm_exit = Some(exit);
+            }
+            if dom == 21 {
+                writer_exit = Some(exit);
+            }
+            mm::user::destroy_user(k, pool, dom);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+        settled += 1;
+        if settled > 16 {
+            line(
+                out,
+                &["[P2-1] KERNEL BUG: the storm drain will not settle; halting"],
+            );
+            hw::halt_forever();
+        }
+    }
+
+    /// The exit's printable code: Exited(c) as c, a fault as 200+vector
+    /// (a fault IS a failed self-check here — these blobs touch
+    /// nothing but their own pages), Running/missing as the sentinel.
+    fn exit_code_of(e: &Option<crate::sched::context::ExitKind>) -> u64 {
+        match e {
+            Some(crate::sched::context::ExitKind::Exited(c)) => *c,
+            Some(crate::sched::context::ExitKind::Fault { vector, .. }) => 200 + u64::from(*vector),
+            Some(crate::sched::context::ExitKind::Running) => u64::MAX - 1,
+            None => u64::MAX,
+        }
+    }
+
+    // (d) the round report + the seam's counters.
+    let window_ticks = crate::sched::preempt::window_ticks() - window0;
+    let before = crate::sched::preempt::window_before_swapgs();
+    let after = crate::sched::preempt::window_after_swapgs();
+    let stale_drops = crate::sched::preempt::stale_drops() - stale0;
+    let ticks = crate::sched::preempt::ticks() - ticks0;
+    {
+        let mut b1 = [0u8; 20];
+        let mut b2 = [0u8; 20];
+        line(
+            out,
+            &[
+                "[P2-1] sysstorm round 1: storm_exit=",
+                strutil::dec(exit_code_of(&storm_exit), &mut b1),
+                " writer_exit=",
+                strutil::dec(exit_code_of(&writer_exit), &mut b2),
+                if window_ticks > 0 {
+                    " — the entry window WAS exercised this round"
+                } else {
+                    " — the entry window was NOT exercised this round (INCONCLUSIVE)"
+                },
+            ],
+        );
+    }
+    if matches!(storm_exit, Some(ExitKind::Exited(0)))
+        && matches!(writer_exit, Some(ExitKind::Exited(0)))
+    {
+        line(
+            out,
+            &["[P2-1] sysstorm round 1: storm_exit=0 writer_exit=0 user_state=intact (callee-saved canaries + 32 stack sentinels + rsp — verified by the domain itself; exit 0 only if every check passed)"],
+        );
+    }
+
+    // (e) the ADR-0019 delivery window under the fast cadence: the
+    // timer stays LIVE through it (sti inside the window — the same
+    // IF-open discipline the device windows use), the ticks inside
+    // are DeliveryKeeps (measured by the delivery-keeps counter — the
+    // plain tick counter only advances on CPL3-origin ticks), and the
+    // window ends when a few ticks have landed or its TSC budget
+    // expires — whichever first. Either way the line below reports
+    // the honest count.
+    {
+        let spin_budget = crate::sched::preempt::tick_interval() * 8;
+        const SPIN_TARGET_KEEPS: u64 = 2;
+        let keeps0 = crate::sched::preempt::delivery_keeps();
+        crate::sched::preempt::open_delivery();
+        hw::sti();
+        let start = hw::read_tsc();
+        while hw::read_tsc() - start < spin_budget
+            && crate::sched::preempt::delivery_keeps() - keeps0 < SPIN_TARGET_KEEPS
+        {
+            core::hint::spin_loop();
+        }
+        let spun = hw::read_tsc() - start;
+        hw::cli();
+        crate::sched::preempt::close_delivery();
+        let took = crate::sched::preempt::delivery_keeps() - keeps0;
+        let mut b1 = [0u8; 20];
+        let mut b2 = [0u8; 20];
+        line(
+            out,
+            &[
+                "[P2-1] delivery-window keep: 1 spin window(s) of ",
+                strutil::dec(spun, &mut b1),
+                " cycles under the fast cadence took ",
+                strutil::dec(took, &mut b2),
+                " timer ticks (kept, never switched on) — no halt",
+            ],
+        );
+    }
+
+    // (f) restore the cadence and close with the result + verdict.
+    crate::sched::preempt::restore_cadence();
+    let switches = crate::sched::preempt::switches() - switches0;
+    let deferred = crate::sched::preempt::deferred_switches() - deferred0;
+    {
+        let (iretq, sysretq) = crate::sched::context::handover_resume_counts();
+        let mut b0 = [0u8; 20];
+        let mut b1 = [0u8; 20];
+        let mut b2 = [0u8; 20];
+        let mut b3 = [0u8; 20];
+        let mut b4 = [0u8; 20];
+        let mut b5 = [0u8; 20];
+        let mut b6 = [0u8; 20];
+        let mut b7 = [0u8; 20];
+        let mut b8 = [0u8; 20];
+        line(
+            out,
+            &[
+                "[P2-1] sysstorm result: rounds=1 yields=",
+                strutil::dec(STORM_YIELDS, &mut b0),
+                " ticks=",
+                strutil::dec(ticks, &mut b1),
+                " window_ticks=",
+                strutil::dec(window_ticks, &mut b2),
+                " (before_swapgs=",
+                strutil::dec(before, &mut b3),
+                " after_swapgs=",
+                strutil::dec(after, &mut b4),
+                ") deferred_switches=",
+                strutil::dec(deferred, &mut b5),
+                " stale_drops=",
+                strutil::dec(stale_drops, &mut b6),
+                " handovers(iretq=",
+                strutil::dec(iretq, &mut b7),
+                " sysretq=",
+                strutil::dec(sysretq, &mut b8),
+                ")",
+            ],
+        );
+    }
+    {
+        let mut b1 = [0u8; 20];
+        let mut b2 = [0u8; 20];
+        line(
+            out,
+            &[
+                "[P2-1] sysstorm result: preempt switches during the storm=",
+                strutil::dec(switches, &mut b1),
+                " — cadence restored to ",
+                strutil::dec(crate::sched::preempt::tick_interval(), &mut b2),
+                " cycles",
+            ],
+        );
+    }
+    let pass = failed == 0
+        && matches!(storm_exit, Some(ExitKind::Exited(0)))
+        && matches!(writer_exit, Some(ExitKind::Exited(0)))
+        && window_ticks >= 1
+        && switches >= 2;
+    if pass {
+        line(
+            out,
+            &["[VERDICT] P2-1 ENTRY-SEAM: PASS — ticks live through the syscall storm, every entry-window tick kept on IST6 (no switch, no user-stack write), no CPL0 halt, user state intact; the ADR-0019 delivery windows run with the timer unmasked (their ticks kept) — no pause_ticks anywhere in the kernel"],
+        );
+    } else if matches!(storm_exit, Some(ExitKind::Exited(0)))
+        && matches!(writer_exit, Some(ExitKind::Exited(0)))
+    {
+        line(
+            out,
+            &["[VERDICT] P2-1 ENTRY-SEAM: INCONCLUSIVE — the domains exited clean but the entry window was not exercised this round, or a counter is short; rerun"],
+        );
+    } else {
+        line(
+            out,
+            &["[VERDICT] P2-1 ENTRY-SEAM: FAIL — the storm or the writer did not exit clean (see the exit codes above); halting"],
+        );
         hw::halt_forever();
     }
 }

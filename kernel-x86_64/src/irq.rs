@@ -283,14 +283,15 @@ pub fn clear_last_delivered() {
 ///
 /// SAFETY of the window itself: every vector that can fire is one of
 /// ours (49..=112 — owned, or a NAMED halt), the spurious vector (a
-/// no-op), or an exception (the existing fault paths). The timer is
-/// masked for the duration. This is the same set the machine can
-/// raise at any SYSRET boundary; the window merely lets it happen
-/// inside the kernel, deliberately, for microseconds.
+/// no-op), or an exception (the existing fault paths). The timer runs
+/// LIVE through the window (ADR-0034: `open_delivery` — a tick inside
+/// is a kept `DeliveryKeep`, never switched on). This is the same set
+/// the machine can raise at any SYSRET boundary; the window merely
+/// lets it happen inside the kernel, deliberately, for microseconds.
 #[cfg(not(test))]
 pub fn wait_for_delivery(budget_tsc: u64) -> Option<u8> {
     use crate::hw;
-    crate::sched::preempt::pause_ticks();
+    crate::sched::preempt::open_delivery();
     LAST_DELIVERED.store(0, Ordering::SeqCst);
     // The idle-aware wait: MONITOR arms the LAST_DELIVERED word,
     // MWAIT sleeps until the delivery's store wakes the line (or an
@@ -317,7 +318,7 @@ pub fn wait_for_delivery(budget_tsc: u64) -> Option<u8> {
         }
         if hw::read_tsc() >= deadline {
             hw::cli();
-            crate::sched::preempt::resume_ticks();
+            crate::sched::preempt::close_delivery();
             return None;
         }
         if mwait_ok {
@@ -345,7 +346,7 @@ pub fn wait_for_delivery(budget_tsc: u64) -> Option<u8> {
         }
     }
     hw::cli();
-    crate::sched::preempt::resume_ticks();
+    crate::sched::preempt::close_delivery();
     Some(LAST_DELIVERED.load(Ordering::SeqCst))
 }
 
@@ -363,7 +364,7 @@ pub fn wait_for_delivery(budget_tsc: u64) -> Option<u8> {
 #[cfg(not(test))]
 pub fn wait_for_delivery_spin(budget_tsc: u64) -> Option<u8> {
     use crate::hw;
-    crate::sched::preempt::pause_ticks();
+    crate::sched::preempt::open_delivery();
     LAST_DELIVERED.store(0, Ordering::SeqCst);
     hw::sti();
     let deadline = hw::read_tsc() + budget_tsc;
@@ -374,7 +375,7 @@ pub fn wait_for_delivery_spin(budget_tsc: u64) -> Option<u8> {
         }
     }
     hw::cli();
-    crate::sched::preempt::resume_ticks();
+    crate::sched::preempt::close_delivery();
     // A silent window is `None` — returning the zero word here would
     // have the caller print "DELIVERED: vector 0x0", a false proof.
     let v = LAST_DELIVERED.load(Ordering::SeqCst);

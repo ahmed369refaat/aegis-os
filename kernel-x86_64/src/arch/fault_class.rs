@@ -191,3 +191,99 @@ mod adr0031_db_tests {
         assert_eq!(classify_debug(0x30, 0x1000, 0, WEND), DebugTrap::KernelBug);
     }
 }
+
+/// ADR-0034: the shape of a timer tick whose frame says CPL0. The
+/// kernel runs IF=0 by construction (SYSCALL clears IF; nothing in
+/// CPL0 ever does `sti` outside a documented window), so a CPL0 timer
+/// frame means the tick arrived in one of the few windows where that
+/// invariant is deliberately suspended. Exactly four shapes are legal;
+/// anything else is a kernel bug and must halt loudly — never billed
+/// to the user, never switched on (the frame does not carry the CPL3
+/// tail the switch path would rewrite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cpl0TickShape {
+    /// The timer LVT is masked: the pending expiry is a stale IRR from
+    /// before the mask (ADR-0023) — acknowledge (the EOI already ran)
+    /// and DROP. No switch may ever happen on it.
+    StaleDrop,
+    /// Inside an ADR-0019 delivery window, whose timer is deliberately
+    /// LIVE (ADR-0034): KEPT — no switch, no user-stack write. The
+    /// device IRQ's bottom half owns the window; the preemption
+    /// decision waits for the next CPL3 tick.
+    DeliveryKeep,
+    /// `rip` inside the syscall entry stub's captured window
+    /// ([LSTAR, the post-sanitize instruction]): KEPT on IST6 — no
+    /// switch, no user-stack write. Nothing in the stub has executed
+    /// yet, so there is no half-updated user state to corrupt; the
+    /// `iretq` returns to the stub, which proceeds.
+    EntryWindowKeep,
+    /// The guarded idle loop's `hlt` (ADR-0023 D7): KEPT — the wake
+    /// pass runs (sleepers wake inside `Kernel::tick`) and the hlt
+    /// resumes.
+    IdleKeep,
+    /// None of the above: the loud halt (the frame's full forensics
+    /// print happens before it, at the call site).
+    KernelBug,
+}
+
+/// Pure classification from the live machine's four window facts
+/// (host-tested). The rip/LSTAR pairing is the caller's — the window
+/// bounds come from `syscall_entry::entry_window()`.
+#[must_use]
+pub fn classify_cpl0_tick(
+    timer_masked: bool,
+    delivery_open: bool,
+    in_entry_window: bool,
+    idle: bool,
+) -> Cpl0TickShape {
+    use Cpl0TickShape::*;
+    // Precedence: a masked timer's IRR is stale no matter what else is
+    // true (every window contract predates the unmask discipline); a
+    // delivery window is the broadest deliberate window; the entry
+    // window and the idle hlt are mutually exclusive in practice (the
+    // idle loop's rip is never inside the stub).
+    if timer_masked {
+        StaleDrop
+    } else if delivery_open {
+        DeliveryKeep
+    } else if in_entry_window {
+        EntryWindowKeep
+    } else if idle {
+        IdleKeep
+    } else {
+        KernelBug
+    }
+}
+
+#[cfg(test)]
+mod adr0034_tick_tests {
+    use super::*;
+    use Cpl0TickShape::*;
+
+    #[test]
+    fn the_four_legal_shapes_classify_by_their_window_fact() {
+        assert_eq!(classify_cpl0_tick(true, false, false, false), StaleDrop);
+        assert_eq!(classify_cpl0_tick(false, true, false, false), DeliveryKeep);
+        assert_eq!(
+            classify_cpl0_tick(false, false, true, false),
+            EntryWindowKeep
+        );
+        assert_eq!(classify_cpl0_tick(false, false, false, true), IdleKeep);
+        // Nothing suspended: the loud halt.
+        assert_eq!(classify_cpl0_tick(false, false, false, false), KernelBug);
+    }
+
+    #[test]
+    fn precedence_masked_beats_everything_delivery_beats_the_entry_window() {
+        assert_eq!(classify_cpl0_tick(true, true, true, true), StaleDrop);
+        assert_eq!(classify_cpl0_tick(false, true, true, true), DeliveryKeep);
+        // The idle flag under an open delivery window still names the
+        // delivery keep (the window is the broader, deliberate state).
+        assert_eq!(classify_cpl0_tick(false, true, false, true), DeliveryKeep);
+        // The entry window outranks plain idle.
+        assert_eq!(
+            classify_cpl0_tick(false, false, true, true),
+            EntryWindowKeep
+        );
+    }
+}

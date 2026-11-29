@@ -116,6 +116,11 @@ pub(crate) fn parked_from_syscall(img: SyscallImage) -> ParkedContext {
         rflags: user_rflags,
         rsp: user_rsp,
         ss: (crate::arch::gdt::USER_DATA | 3) as u64,
+        // A syscall-boundary image: its RCX/R11 slots hold the SYSCALL
+        // ABI pair (rcx = user rip, r11 = user rflags — see the gprs
+        // comments above), so SYSRET restores it exactly. The sysretq
+        // entry (ADR-0034's flag).
+        frame_parked: false,
     }
 }
 
@@ -550,6 +555,104 @@ mod boot {
         });
     }
 
+    /// P2-1 / ADR-0034: settle an exit exactly as the dispatcher
+    /// settles one — the completed mailbox (with the K23 accounting
+    /// facts: the live mask and the stack high-water, readable only
+    /// while the run is still in hand), the scheduler's `on_exit`
+    /// (the exited entity must never be picked again; the RESOURCE
+    /// teardown stays the spawner's drain), and the wait4 parent
+    /// wake. Shared by `dispatch_next` and `exit_resume` so the two
+    /// settle paths can never drift apart.
+    fn settle_exit(exited: crate::sched::context::UserRun) {
+        let facts = super::ExitFacts {
+            mask: exited.mask,
+            stack_pages: exited.stack_high_water_pages(),
+        };
+        if !record_completed(exited.domain, exited.exit, facts) {
+            serial::write_str("[SCHD] KERNEL BUG: completed mailbox overflow\n");
+            hw::halt_forever();
+        }
+        if let Some(k) = context::kernel_mut() {
+            let _ = preempt::on_exit(&mut k.sched, exited.domain);
+            super::wake_parent_waiter(k, exited.domain);
+        }
+    }
+
+    /// P2-1 / ADR-0034: the exit path for a run whose excursion began
+    /// at kmain's FLAT level (chain depth 0) — SYS_EXIT's arm and the
+    /// CPL3 fault branch jump here instead of straight to
+    /// `resume_kernel`.
+    ///
+    /// Why: the preemptor can switch a flat-launched PARENT to its
+    /// fork-parked CHILD before the parent ever blocks (the tick path
+    /// rewrites the interrupt frame in place — the resume chain, and
+    /// with it the depth bookkeeping, never changes). The child's exit
+    /// then arrives at depth 0 with a LIVE PARENT: returning it raw to
+    /// kmain's launch label used to surface as the step's own domain
+    /// exiting ("[M3] init: ERROR: dom=107 exit=7", found live on
+    /// `--verify-q35-noiommu`), and settling it into the mailbox
+    /// without handing the CPU back strands the parent parked-runnable
+    /// while kmain's drain consumes the child's entry out from under
+    /// the parent's wait4 ("[M3] linux-abi: ERROR: dom=105 exit=7").
+    ///
+    /// The settle is one path — `settle_exit` — exactly as a
+    /// dispatcher exit would settle it: mailbox, scheduler, wait4
+    /// parent wake. The hand-back differs by caller:
+    ///
+    /// - **SYS_EXIT's arm** (this fn, `exit_resume`) runs on the
+    ///   SYSCALL kernel stack, where the nested dispatcher's frames
+    ///   sit below the arm's — the exact depth discipline
+    ///   `park_current_from_syscall → dispatch_next` already proves —
+    ///   so the flat child exit settles and then STARTS the
+    ///   dispatcher, which picks the (runnable, frame-parked) parent,
+    ///   whose wait4 consumes the entry; the parent's own exit returns
+    ///   to the dispatcher, which unwinds to kmain with only the
+    ///   parent's exit left to drain. The launch label and the saved
+    ///   chain are kmain's own — `dispatch_next`'s unwind lands there.
+    ///
+    /// - **The CPL3 fault branch** (`fault_exit_resume`) arrives on
+    ///   the IST6 stack, and IST6 cannot nest (ADR-0030) — a
+    ///   dispatcher there would idle on the very stack every interrupt
+    ///   re-enters. It settles and returns to the launcher; the
+    ///   launcher's drain hands the CPU on. (A handover from inside
+    ///   the exit path was tried here and broke the ps2 lane — the
+    ///   parked resume point lands in the fault frames' own stack
+    ///   region; settle-only is what both lanes prove.)
+    pub fn exit_resume() -> ! {
+        flat_child_exit(true)
+    }
+
+    /// The IST6-safe twin of `exit_resume` — see its doc for the fault
+    /// path's constraint. Settle, return to the launcher, no
+    /// dispatcher.
+    pub fn fault_exit_resume() -> ! {
+        flat_child_exit(false)
+    }
+
+    fn flat_child_exit(dispatch: bool) -> ! {
+        let child_of_live_parent = match (context::kernel_mut(), context::active_domain()) {
+            (Some(k), Some(dom)) => k.parent_can_reap(dom),
+            _ => false,
+        };
+        if context::park_chain_depth() == 0 && child_of_live_parent {
+            let Some(run) = context::try_take() else {
+                serial::write_str("[SCHD] KERNEL BUG: a flat-level exit with no run in the slot\n");
+                hw::halt_forever();
+            };
+            settle_exit(run);
+            serial::write_str("[SCHD] a child exited at the flat level (the preemptor ran it before its parent blocked) — settled like a dispatcher exit: mailbox, scheduler, parent wake (ADR-0034)\n");
+            if dispatch {
+                // The SYS_EXIT path: the parent's wait4 owns the entry
+                // — the dispatcher gives it the CPU and unwinds to
+                // kmain only when the run set empties.
+                dispatch_next()
+            }
+            // The fault path: no dispatcher on IST6 — fall through to
+            // the launcher.
+        }
+        context::resume_kernel()
+    }
+
     /// Hand the CPU to the next runnable domain — or idle until one
     /// is — until the run set empties, then UNWIND to the outer
     /// launch point (kmain). The shape mirrors kmain's own handover
@@ -609,28 +712,13 @@ mod boot {
                                 // layout (1 page canonical, 2048 for
                                 // the PM's SERVICE stack), and every
                                 // access goes through the direct map.
-                                let facts = super::ExitFacts {
-                                    mask: exited.mask,
-                                    stack_pages: exited.stack_high_water_pages(),
-                                };
-                                if !record_completed(exited.domain, exited.exit, facts) {
-                                    serial::write_str(
-                                        "[SCHD] KERNEL BUG: completed mailbox overflow\n",
-                                    );
-                                    hw::halt_forever();
-                                }
-                                // The SCHEDULER question settles NOW
-                                // (the exited entity must never be
-                                // picked again); the RESOURCE teardown
-                                // stays the spawner's drain (kmain).
-                                if let Some(k) = context::kernel_mut() {
-                                    let _ = preempt::on_exit(&mut k.sched, exited.domain);
-                                    // wait4 (slice 3): a parent blocked
-                                    // in the wait4 re-execute image
-                                    // wakes NOW — its re-executed arm
-                                    // consumes this entry and reaps.
-                                    super::wake_parent_waiter(k, exited.domain);
-                                }
+                                // P2-1 / ADR-0034: one settle path —
+                                // `settle_exit` below — shared with
+                                // `exit_resume` so the flat-level settle
+                                // and the dispatcher settle can never drift
+                                // apart (the K23 accounting facts and the
+                                // scheduler/parent wake live there).
+                                settle_exit(exited);
                             }
                             continue;
                         }
@@ -669,8 +757,8 @@ mod boot {
 
 #[cfg(not(test))]
 pub use boot::{
-    park_current_exec_image, park_current_from_syscall, park_current_reexec,
-    parked_from_current_syscall,
+    exit_resume, fault_exit_resume, park_current_exec_image, park_current_from_syscall,
+    park_current_reexec, parked_from_current_syscall,
 };
 
 #[cfg(test)]

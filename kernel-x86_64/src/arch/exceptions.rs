@@ -386,12 +386,17 @@ fn dispatch(f: &mut ExceptionFrame) {
         // with GS still user-side — swap it back before resuming (the
         // exact pairing the SYS_EXIT path performs).
         hw::swapgs();
-        // Resume the launch point: kmain takes the run, reports the
-        // fault as the run's exit kind, restores the kernel CR3, and
-        // proceeds to the next run. (The user CR3 stays active across
-        // the jump — the shared kernel half covers every static the
-        // resume path touches, and kmain writes CR3 back on take.)
-        crate::sched::context::resume_kernel();
+        // The exit path: kmain takes the run, reports the fault as the
+        // run's exit kind, restores the kernel CR3, and proceeds to
+        // the next run. (The user CR3 stays active across the jump —
+        // the shared kernel half covers every static the resume path
+        // touches, and kmain writes CR3 back on take.) P2-1 /
+        // ADR-0034: a CHILD's fault exit that arrives at the flat
+        // level (the preemptor ran it before its parent blocked)
+        // settles through park::fault_exit_resume — the IST6-safe
+        // twin (no dispatcher ever runs on this stack; the launcher's
+        // drain hands the CPU on).
+        crate::sched::park::fault_exit_resume();
     }
 
     // ── expected, armed selftests ────────────────────────────────────

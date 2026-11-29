@@ -346,6 +346,24 @@ impl<const N: usize> Kernel<N> {
         self.procs.count()
     }
 
+    /// P2-1 (ADR-0034): would `pid`'s exit land on a LIVING parent that
+    /// can reap it? The flat-level exit path (`park::exit_resume` in
+    /// the kernel crate) asks this to decide whether a child's exit
+    /// needs dispatcher-style settling — mailbox, scheduler, parent
+    /// wake — before control returns to the launcher. Parentless
+    /// (supervisor-spawned) domains, dead parents, and self-references
+    /// answer NO: their exits return to the launcher raw, exactly as
+    /// before.
+    #[must_use]
+    pub fn parent_can_reap(&self, pid: u32) -> bool {
+        match self.procs.get(pid) {
+            Some(meta) => {
+                meta.parent != 0 && meta.parent != pid && self.domain(meta.parent).is_some()
+            }
+            None => false,
+        }
+    }
+
     /// ADR-0022 D2 — the native spawn primitive: a fresh process from
     /// an executable with EXPLICIT inheritance. `fd_map` is the ONLY
     /// thing the child receives (no ambient fds, no ambient caps: the

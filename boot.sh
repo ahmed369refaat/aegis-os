@@ -36,7 +36,7 @@ STUB_OBJ=target/stub.o
 IMAGE=target/aegis-boot.elf
 
 echo "==> [0/4] building the ring-3 example blobs (rustc --emit=obj + objcopy)"
-for b in ring3-hello ring3-rogue ring3-edge ring3-preempt ring3-files ring3-init ring3-netd ring3-vblk ring3-rogue-drv ring3-exec-caller ring3-pkg-caller ring3-vnetd ring3-e1kdom; do
+for b in ring3-hello ring3-rogue ring3-edge ring3-preempt ring3-files ring3-init ring3-netd ring3-vblk ring3-rogue-drv ring3-exec-caller ring3-pkg-caller ring3-vnetd ring3-e1kdom ring3-sysstorm; do
     rustc --edition 2021 --crate-type=lib --emit=obj \
           --target x86_64-unknown-none -O "examples/$b/src/lib.rs" \
           -o "target/$b.o"
@@ -922,6 +922,17 @@ if [ "$MODE" = "verify" ]; then
   grep -qF "[CAP] selftest: fill/refuse/drain/reuse ok (all layers honest)" "$LOG" || { echo "VERIFY FAIL: capacity selftest verdict missing"; ok=0; }
   if ! grep -qF "[RING3] launch blocked: ring-3 entry faults in this QEMU build" "$LOG"; then
     grep -qF "[EXC] guard selftest: stack guard #PF ok" "$LOG" || { echo "VERIFY FAIL: guard-page #PF marker missing"; ok=0; }
+  fi
+  # ── P2-1 / ADR-0034: the syscall-entry tick seam (every lane — the
+  # storm step is ungated like the preemption proof it follows) ──
+  grep -qF "[P2-1] window-keep selftest: failed=0" "$LOG" || { echo "VERIFY FAIL: P2-1 window-keep selftest missing or failed"; ok=0; }
+  grep -qF "[P2-1] sysstorm result: rounds=1 yields=" "$LOG" || { echo "VERIFY FAIL: P2-1 sysstorm result line missing"; ok=0; }
+  grep -qF "[VERDICT] P2-1 ENTRY-SEAM: PASS" "$LOG" || { echo "VERIFY FAIL: P2-1 entry-seam verdict missing (INCONCLUSIVE = the entry window was never exercised)"; ok=0; }
+  grep -qF "[P2-1] delivery-window keep:" "$LOG" || { echo "VERIFY FAIL: P2-1 delivery-window keep line missing"; ok=0; }
+  p21_window="$(sed -n 's/^\[P2-1\] sysstorm result: rounds=[0-9]* yields=[0-9]* ticks=[0-9]* window_ticks=\([0-9]*\).*/\1/p' "$LOG" | head -n1)"
+  if [ -z "$p21_window" ] || [ "$p21_window" = "0" ]; then
+    echo "VERIFY FAIL: P2-1 sysstorm window_ticks=$p21_window (the seam was not exercised)"
+    ok=0
   fi
   # ── ADR-0013 lane markers (driver stack, PR 0.3) ──
   case "${1:-}" in

@@ -601,9 +601,11 @@ pub(crate) fn tcpip_step<const N: usize>(
         // the run needs tick timing: the service is a POLLER (its
         // fairness is SCHED_YIELD, its clock is CLOCK_GETTIME), and
         // the client's wake is the reply's pipe write, not a tick.
-        // Masked, any seam delivery is the carve-out's stale-IRR
-        // drop — exactly the modeled shape.
-        crate::sched::preempt::pause_ticks();
+        // P2-1 / ADR-0034: the timer runs LIVE through the window now
+        // (`open_delivery`) — any seam tick is a kept DeliveryKeep,
+        // the exact modeled shape, and no switch ever happens on it.
+        let t0 = crate::sched::preempt::ticks();
+        crate::sched::preempt::open_delivery();
         let kernel_cr3 = crate::hw::read_cr3();
         crate::sched::context::stash_parked(
             svc.run,
@@ -851,9 +853,20 @@ pub(crate) fn tcpip_step<const N: usize>(
 
         crate::drvstack::netdata::disarm();
 
-        // The run's window is over: the tick resumes (reloaded,
-        // unmasked — the ADR-0019 resume discipline).
-        crate::sched::preempt::resume_ticks();
+        // The run's window is over: the delivery flag drops (the
+        // timer never stopped — ADR-0034's live-window discipline).
+        crate::sched::preempt::close_delivery();
+        {
+            let mut b = [0u8; 20];
+            crate::serial::write_str(
+                "[P2-1] tcpip step ran with the timer LIVE (no pause_ticks): ticks=",
+            );
+            crate::serial::write_str(crate::strutil::dec(
+                crate::sched::preempt::ticks() - t0,
+                &mut b,
+            ));
+            crate::serial::write_str("\n");
+        }
 
         // ── NOW the domains go: every report has been read (the
         // destroy scrubs the frames — the reads above are the whole

@@ -136,6 +136,40 @@ pub const DIVIDE_BY_16: u32 = 0x3;
 /// several ticks while the spinner spans ~100).
 pub const PERIODIC_FALLBACK_COUNT: u32 = 500_000;
 
+/// P2-1 / ADR-0034: program a periodic-mode initial count directly —
+/// the fast cadence for the syscall-storm proof (the kernel clock
+/// divisor itself is untouched: only the timer's cadence changes for
+/// the storm's duration, restored right after by `reload_periodic`).
+#[cfg(not(test))]
+pub fn set_periodic_count(count: u32) {
+    write32(REG_TIMER_INIT_COUNT, count);
+}
+
+/// The count for a `divisor`-fraction cadence of the normal periodic
+/// interval — pure, host-tested (1/64 of the 500 000 fallback is 7812,
+/// the storm's fast cadence on this QEMU).
+#[must_use]
+pub const fn periodic_count_for(divisor: u64) -> u32 {
+    (PERIODIC_FALLBACK_COUNT as u64 / divisor) as u32
+}
+
+#[cfg(test)]
+mod p21_cadence_tests {
+    use super::*;
+
+    #[test]
+    fn the_fast_cadence_is_a_fraction_of_the_normal_count() {
+        assert_eq!(periodic_count_for(1), PERIODIC_FALLBACK_COUNT);
+        assert_eq!(periodic_count_for(64), 7812, "the storm's 1/64 cadence");
+        // A divisor past the whole count floors at zero — honest, not
+        // wrapping.
+        assert_eq!(
+            periodic_count_for(u64::from(PERIODIC_FALLBACK_COUNT) + 1),
+            0
+        );
+    }
+}
+
 /// PTE bits for the LAPIC window: present, writable, 1 GiB page size
 /// (bit 7), global, no-execute — kernel-only MMIO, same discipline as
 /// the direct map (ADR-0002: RW, never X).

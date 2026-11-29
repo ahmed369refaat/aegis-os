@@ -336,10 +336,14 @@ mod exec {
                         run.domain,
                     );
                 }
-                // GS back to the kernel view, then jump to the launch
-                // point — SYSRET never happens for EXIT.
+                // GS back to the kernel view, then the exit path —
+                // SYSRET never happens for EXIT. P2-1 / ADR-0034: a
+                // child's exit that arrives at the FLAT level (the
+                // preemptor ran it before its parent blocked) settles
+                // through park::exit_resume instead of returning raw
+                // to the launcher.
                 hw::swapgs();
-                context::resume_kernel();
+                crate::sched::park::exit_resume();
             }
             Decision::Allowed if nr8 == SYS_WRITE => sys_write(run, a1, a2, a3),
             Decision::Allowed if nr8 == SYS_SCHED_YIELD => sys_sched_yield(run),

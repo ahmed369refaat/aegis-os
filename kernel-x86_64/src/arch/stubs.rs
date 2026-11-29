@@ -13,41 +13,12 @@
 
 use core::arch::naked_asm;
 
-/// Which vectors take an IST stack (index into TSS.ist). PR-1.4: #PF
-/// moves to IST5 — the inter-privilege RSP0 delivery path proved
-/// unreliable in this environment while IST delivery from CPL3 is
-/// proven working (see `docs/arch/syscall-entry.md`).
-const fn ist_for(vector: u8) -> u8 {
-    match vector {
-        8 => 1,  // #DF: the current stack may be the thing that is broken
-        2 => 2,  // #NMI: can interrupt any context, including other ISTs
-        18 => 3, // #MC: most severe, its own stack
-        12 => 4, // #SS: a stack fault cannot trust that stack
-        14 => 5, // #PF: own stack since PR-1.4 (was: none)
-        // ADR-0031 section B: #DB gets its own stack (IST7). A user-set
-        // TF that survives the SYSCALL transition traps inside the
-        // entry stub — possibly after the stub switched RSP to the
-        // kernel stack but before its frame is complete, where a
-        // same-stack push would clobber the half-built frame. The
-        // handler clears TF in the saved frame and resumes (see
-        // exceptions::dispatch's #DB branch); every other source is
-        // the ordinary CPL3-fault or forensics route.
-        1 => 7,
-        // ADR-0030's third shape, SOLVED: an interrupt delivered at
-        // CPL0 keeps the CURRENT stack — and in the syscall-entry
-        // window (after SYSCALL switched CPL but before the stub
-        // switched RSP) the current stack is the USER stack, so the
-        // CPU's interrupt-frame push is a supervisor write to a user
-        // page, and SMAP faults it (err=3, cr2 = the stack page's
-        // top qword, rip = the entry's first instruction — the exact
-        // signature the forensics caught live). IST6 gives every
-        // interrupt an unconditional kernel-stack switch; the `cli`
-        // at exception_common's head makes IST6 single-threaded (a
-        // second vector cannot deliver while the first runs).
-        32..=112 | 255 => 6,
-        _ => 0,
-    }
-}
+// ADR-0034: the IST policy moved to `arch::ist_policy` — pure,
+// host-tested, the single table the IDT gate build consults (every
+// interrupt vector 32..=112 and 255 on IST6; the named exceptions keep
+// their own slots). The old table lived here as a private const fn no
+// test could reach.
+use super::ist_policy::ist_for;
 
 macro_rules! vector_stub {
     ($name:ident, $vector:expr, err) => {
