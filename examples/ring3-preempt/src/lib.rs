@@ -1506,8 +1506,22 @@ pipe_b_got:
     xor edx, edx
     mov r10d, 1                       /* WNOHANG */
     syscall
+    /* P2-2's honest interleaving (reachable since ADR-0034's flat-
+     * level hand-back): a tick between the fork and this probe can
+     * run the fork-parked child to its exit(7) AT THE FLAT LEVEL; the
+     * kernel settles it and hands the CPU back, and THIS probe then
+     * finds the child already reaped — its pid + wstatus(7<<8)
+     * instead of 0. Both answers are legal Unix interleavings of the
+     * same proof; both are accepted. */
     test rax, rax
-    jnz 222f
+    jz wnohang_empty
+    cmp rax, r15                      /* the pid IS the fork's child */
+    jne 222f
+    cmp dword ptr [r14], 0x0700       /* wstatus == 7 << 8, reaped */
+    jne 222f
+    jmp wnohang_after                 /* the child is consumed — skip
+                                          the blocking wait4 */
+wnohang_empty:
     mov eax, 61                       /* wait4(-1, ws, 0, 0): the BLOCKING
                                           wait — the syscall parks (rip-2:
                                           resume RE-EXECUTES it), the
@@ -1527,6 +1541,7 @@ pipe_b_got:
                                            WEXITSTATUS == 7 — the status
                                            crossed the boundary */
     jne 224f
+wnohang_after:
     mov eax, 61                       /* after the reap: no children ->
                                           -ECHILD (Linux 10), even WNOHANG */
     mov rdi, -1
@@ -2171,7 +2186,7 @@ slow_wr_spin:
     mov edi, 221
     syscall
 222: mov eax, 231
-    mov edi, 222                      /* wait4 WNOHANG did not answer 0 */
+    mov edi, 222                      /* wait4 WNOHANG answered neither 0 (child not ready) nor the reaped child (pid + wstatus 7<<8) */
     syscall
     mov eax, 63                       /* the internal fallback (pre-v1 legibility) */
     mov edi, 222

@@ -36,7 +36,7 @@ STUB_OBJ=target/stub.o
 IMAGE=target/aegis-boot.elf
 
 echo "==> [0/4] building the ring-3 example blobs (rustc --emit=obj + objcopy)"
-for b in ring3-hello ring3-rogue ring3-edge ring3-preempt ring3-files ring3-init ring3-netd ring3-vblk ring3-rogue-drv ring3-exec-caller ring3-pkg-caller ring3-vnetd ring3-e1kdom ring3-sysstorm; do
+for b in ring3-hello ring3-rogue ring3-edge ring3-preempt ring3-files ring3-init ring3-netd ring3-vblk ring3-rogue-drv ring3-exec-caller ring3-pkg-caller ring3-vnetd ring3-e1kdom ring3-sysstorm ring3-nvmed; do
     rustc --edition 2021 --crate-type=lib --emit=obj \
           --target x86_64-unknown-none -O "examples/$b/src/lib.rs" \
           -o "target/$b.o"
@@ -340,6 +340,13 @@ case "${1:-}" in
       "[VBLKD] driver-domains=1"  # the migrated driver ran its whole proof at CPL=3
       "[VBLKD] read sector 0 at CPL=3"  # byte-identical to the ring-0 path's read
       "[VBLKD] rogue driver domain contained"  # the quarantine: a bad driver loses its device, the boot continues
+      # P2-2 (ADR-0035): the SECOND migrated storage driver — NVMe as a
+      # ring-3 driver domain: the reset, its OWN admin qpair, the I/O
+      # qpair and the LBA-0 read all at CPL=3 through the devreg
+      # channel (IOMMU mandatory), the read byte-identical to the
+      # ring-0 path's, the out-of-window probe refused and counted.
+      "[NVMED] driver-domains=1"
+      "[NVMED] read LBA 0 at CPL=3"
       "[KBD2] negotiated scancode set 2, ack="  # the real 0xF0/0x02 exchange
       "[EXT2] hello.txt (inode 12, 17 bytes): \"HELLO-AEGIS-EXT2.\" ← read-only ext2 over AHCI"  # the mount LIVE (ADR-0014: the stale FIS was three driver bugs)
       "[EXT2] /bin/hello: "  # K20 (P0-3): the gcc ELF read off the disk into the exec registry
@@ -546,6 +553,13 @@ if [ "$MODE" = "verify" ] && { [ "${1:-}" = "--verify-q35" ] || [ "${1:-}" = "--
 fi
 if [ "$MODE" = "verify" ] && [ "${1:-}" = "--verify-q35" ]; then
   dd if=/dev/zero of=target/nvme0.img bs=1K count=128 status=none
+  # P2-2 (ADR-0035): a KNOWN nonzero pattern at LBA 0 — the ring-0 and
+  # the ring-3 driver-domain reads must agree on THESE bytes (an
+  # all-zero image would make the byte-identity proof vacuous). No
+  # 0x55AA boot signature at 510, so SeaBIOS still skips it as a boot
+  # disk.
+  printf 'AEGIS-NVME-LBA0-TRUTH-PATTERN-0123456789abcdef' | \
+    dd of=target/nvme0.img bs=1 seek=0 conv=notrunc status=none
   dd if=/dev/zero of=target/usb0.img  bs=1K count=64  status=none
 fi
 if [ "$MODE" = "verify" ] && [ "${1:-}" = "--verify-persist" ]; then
@@ -926,7 +940,7 @@ if [ "$MODE" = "verify" ]; then
   # ── P2-1 / ADR-0034: the syscall-entry tick seam (every lane — the
   # storm step is ungated like the preemption proof it follows) ──
   grep -qF "[P2-1] window-keep selftest: failed=0" "$LOG" || { echo "VERIFY FAIL: P2-1 window-keep selftest missing or failed"; ok=0; }
-  grep -qF "[P2-1] sysstorm result: rounds=1 yields=" "$LOG" || { echo "VERIFY FAIL: P2-1 sysstorm result line missing"; ok=0; }
+  grep -qF "[P2-1] sysstorm result: rounds=" "$LOG" || { echo "VERIFY FAIL: P2-1 sysstorm result line missing"; ok=0; }
   grep -qF "[VERDICT] P2-1 ENTRY-SEAM: PASS" "$LOG" || { echo "VERIFY FAIL: P2-1 entry-seam verdict missing (INCONCLUSIVE = the entry window was never exercised)"; ok=0; }
   grep -qF "[P2-1] delivery-window keep:" "$LOG" || { echo "VERIFY FAIL: P2-1 delivery-window keep line missing"; ok=0; }
   p21_window="$(sed -n 's/^\[P2-1\] sysstorm result: rounds=[0-9]* yields=[0-9]* ticks=[0-9]* window_ticks=\([0-9]*\).*/\1/p' "$LOG" | head -n1)"

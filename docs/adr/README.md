@@ -41,3 +41,4 @@ it does not merge.
 | [0020](0020-multi-bus-pci-ecam.md) | Multi-bus PCI: the ECAM config seam + the recursive bridge walk, lifting the bus-0-only refusal | Accepted (review round 6) |
 | [0021](0021-ring3-syscall-surface.md) | The ring-3 syscall surface: the marshaling seam and the gate/execute split | Accepted (round J — the file family live, the eighth boot run) |
 | [0034](0034-syscall-entry-tick-seam-closed.md) | The syscall-entry tick seam, closed: every interrupt on IST6, the four kept CPL0 tick shapes, delivery windows unmasked, flat-level child exits settled and dispatched — no pause_ticks | Accepted (P2-1) |
+| [0035](0035-nvme-driver-domain.md) | NVMe as a ring-3 driver domain: the ring-0 half shrinks to the claim + the BAR0 core window + the broker mapping + the teardown; reset/admin-qpair/CreateIoCq+Sq/read at CPL=3, byte-identical to the ring-0 path; every queue base page-aligned (two live findings) | Accepted (P2-2) |

@@ -15,6 +15,23 @@ use crate::strutil::line;
 /// the two data pages).
 pub const NVME_OWNER: u32 = 46;
 
+/// P2-2 (ADR-0035): the ring-0 proof's read of LBA 0 (the first 8
+/// bytes), for the driver-domain path's byte-identity check. 0 means
+/// "no truth" — the q35 disk image carries a known nonzero pattern at
+/// LBA 0, so a real read never reads back zero there.
+static LBA0_TRUTH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The ring-0 path's LBA-0 read, or `None` when the ring-0 proof did
+/// not run — the NVMe driver domain's own read of the same LBA must
+/// match it byte-for-byte.
+#[must_use]
+pub fn lba0_truth() -> Option<u64> {
+    match LBA0_TRUTH.load(core::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        v => Some(v),
+    }
+}
+
 // NVMe controller registers (BAR0 offsets).
 
 const NVME_CAP: u64 = 0x00;
@@ -620,6 +637,9 @@ pub(crate) fn nvme_step<const N: usize>(
         return;
     }
     let d0 = crate::memops::read_u64(data2);
+    // P2-2 (ADR-0035): record the truth for the driver-domain path's
+    // byte-identity check.
+    LBA0_TRUTH.store(d0, core::sync::atomic::Ordering::SeqCst);
     let mut hd = [0u8; 18];
     line(
         out,

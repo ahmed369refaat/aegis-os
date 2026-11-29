@@ -33,6 +33,7 @@ mod e1kdom;
 pub(crate) mod netdata;
 mod netutil;
 mod nvme;
+mod nvmedom;
 mod pci;
 mod persist;
 mod tcpip;
@@ -170,6 +171,12 @@ pub fn driver_stack_step<const N: usize>(
                 // the encrypted echo.
                 tls::tls_step(k, pool, out, &mut broker, &inv);
                 nvme::nvme_step(k, pool, out, &mut broker, &inv);
+                // P2-2 (ADR-0035): the SECOND migrated storage driver —
+                // the NVMe as a ring-3 driver domain, right after the
+                // ring-0 proof it verifies against (the device is free:
+                // the ring-0 session closed, and this domain RESETS the
+                // controller onto its OWN queues at CPL=3).
+                nvmedom::nvmedom_step(k, pool, out, &mut broker, &inv);
                 ahci::ahci_step(k, pool, out, &mut broker, &inv);
                 // Phase 6 S5: the M3 exit criterion — files that survive
                 // the reboot (after the AHCI file demos, its own disk).

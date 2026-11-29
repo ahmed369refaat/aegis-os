@@ -5010,6 +5010,15 @@ fn p2_1_sysstorm_step<const N: usize>(
     // SYS_WRITE rounds beside a syscall-heavy neighbour) and the
     // sysstorm domain (24 000 yields, own-state verification).
     const STORM_YIELDS: u64 = 24_000;
+    // The entry-window tick is a TIMING event — the tick must land
+    // inside the stub's ~2-instruction window mid-syscall — and a run
+    // whose phase never aligns gets ONE honest retry at 1/256: a
+    // different cadence, a different phase relationship, not a rigged
+    // one.
+    const STORM_ROUNDS: u64 = 2;
+    let mut rounds = 0u64;
+    let mut storm_ok_all = true;
+    let mut writer_ok_all = true;
     static WRITER_DATA: [u8; 0x90] = storm_writer_data_page();
     static STORM_DATA: [u8; 8] = STORM_YIELDS.to_le_bytes();
 
@@ -5037,107 +5046,124 @@ fn p2_1_sysstorm_step<const N: usize>(
         d
     }
 
-    let writer = match mm::user::spawn_user_blob(
-        k,
-        pool,
-        21,
-        aegis_os::profile::service_profile(),
-        RING3_PREEMPT,
-        &WRITER_DATA,
-    ) {
-        Ok(sp) => sp,
-        Err(_) => {
-            line(out, &["[P2-1] ERROR: writer spawn failed; halting"]);
-            hw::halt_forever();
-        }
-    };
-    let storm = match mm::user::spawn_user_blob(
-        k,
-        pool,
-        22,
-        aegis_os::profile::service_profile(),
-        RING3_SYSSTORM,
-        &STORM_DATA,
-    ) {
-        Ok(sp) => sp,
-        Err(_) => {
-            line(out, &["[P2-1] ERROR: sysstorm spawn failed; halting"]);
-            hw::halt_forever();
-        }
-    };
-    {
-        let mut b = [0u8; 20];
-        line(
-            out,
-            &[
-                "[P2-1] sysstorm round 1: domain 22 makes ",
-                strutil::dec(STORM_YIELDS, &mut b),
-                " yield excursions, writer 21 parked beside it",
-            ],
-        );
-    }
-
-    // Park the writer (the storm's first yield starts the dispatcher,
-    // which runs both under the timer); launch the storm through the
-    // fresh SYSRET path.
-    crate::sched::context::stash_parked(
-        writer.run,
-        crate::sched::context::ParkedContext::from_user_context(&writer.ctx),
-    );
-    let kernel_cr3 = hw::read_cr3();
-    storm.run.tables.activate();
-    crate::sched::context::begin(storm.run);
-    crate::sched::context::launch(&storm.ctx);
-    // Reached only via the exit paths (SYS_EXIT / a fault) once the
-    // dispatcher's run set empties: both exits are settled by then —
-    // the mailbox (the dispatcher's settle, or exit_resume's
-    // flat-level settle) or the run slot itself.
-    hw::write_cr3(kernel_cr3);
-
-    // The settle drain: the run slot (a flat-level exit returned raw)
-    // and the completed mailbox (a dispatcher or flat-level settle),
-    // until both domains are accounted for.
+    // The last round's exit kinds are the reported ones.
     let mut storm_exit: Option<ExitKind> = None;
     let mut writer_exit: Option<ExitKind> = None;
-    let mut settled = 0usize;
-    loop {
-        let mut progressed = false;
-        if let Some(run) = crate::sched::context::try_take() {
-            let dom = run.domain;
-            let exit = run.exit;
-            if dom == 22 {
-                storm_exit = Some(exit);
-            }
-            if dom == 21 {
-                writer_exit = Some(exit);
-            }
-            mm::user::destroy_user(k, pool, dom);
-            let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
-            progressed = true;
+    while rounds < STORM_ROUNDS {
+        rounds += 1;
+        if rounds > 1 {
+            crate::sched::preempt::set_fast_cadence(256);
         }
-        while let Some((dom, exit)) = crate::sched::park::completed_drain() {
-            if dom == 22 {
-                storm_exit = Some(exit);
+        let writer = match mm::user::spawn_user_blob(
+            k,
+            pool,
+            21,
+            aegis_os::profile::service_profile(),
+            RING3_PREEMPT,
+            &WRITER_DATA,
+        ) {
+            Ok(sp) => sp,
+            Err(_) => {
+                line(out, &["[P2-1] ERROR: writer spawn failed; halting"]);
+                hw::halt_forever();
             }
-            if dom == 21 {
-                writer_exit = Some(exit);
+        };
+        let storm = match mm::user::spawn_user_blob(
+            k,
+            pool,
+            22,
+            aegis_os::profile::service_profile(),
+            RING3_SYSSTORM,
+            &STORM_DATA,
+        ) {
+            Ok(sp) => sp,
+            Err(_) => {
+                line(out, &["[P2-1] ERROR: sysstorm spawn failed; halting"]);
+                hw::halt_forever();
             }
-            mm::user::destroy_user(k, pool, dom);
-            let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
-            progressed = true;
-        }
-        if !progressed {
-            break;
-        }
-        settled += 1;
-        if settled > 16 {
+        };
+        {
+            let mut b1 = [0u8; 20];
+            let mut b2 = [0u8; 20];
             line(
                 out,
-                &["[P2-1] KERNEL BUG: the storm drain will not settle; halting"],
+                &[
+                    "[P2-1] sysstorm round ",
+                    strutil::dec(rounds, &mut b1),
+                    ": domain 22 makes ",
+                    strutil::dec(STORM_YIELDS, &mut b2),
+                    " yield excursions, writer 21 parked beside it",
+                ],
             );
-            hw::halt_forever();
         }
-    }
+
+        // Park the writer (the storm's first yield starts the dispatcher,
+        // which runs both under the timer); launch the storm through the
+        // fresh SYSRET path.
+        crate::sched::context::stash_parked(
+            writer.run,
+            crate::sched::context::ParkedContext::from_user_context(&writer.ctx),
+        );
+        let kernel_cr3 = hw::read_cr3();
+        storm.run.tables.activate();
+        crate::sched::context::begin(storm.run);
+        crate::sched::context::launch(&storm.ctx);
+        // Reached only via the exit paths (SYS_EXIT / a fault) once the
+        // dispatcher's run set empties: both exits are settled by then —
+        // the mailbox (the dispatcher's settle, or exit_resume's
+        // flat-level settle) or the run slot itself.
+        hw::write_cr3(kernel_cr3);
+
+        // The settle drain: the run slot (a flat-level exit returned raw)
+        // and the completed mailbox (a dispatcher or flat-level settle),
+        // until both domains are accounted for. The exit kinds live
+        // OUTSIDE the rounds loop — the last round's are the reported
+        // ones; the rounds' cleanliness accumulates in *_ok_all.
+        let mut settled = 0usize;
+        loop {
+            let mut progressed = false;
+            if let Some(run) = crate::sched::context::try_take() {
+                let dom = run.domain;
+                let exit = run.exit;
+                if dom == 22 {
+                    storm_exit = Some(exit);
+                }
+                if dom == 21 {
+                    writer_exit = Some(exit);
+                }
+                mm::user::destroy_user(k, pool, dom);
+                let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+                progressed = true;
+            }
+            while let Some((dom, exit)) = crate::sched::park::completed_drain() {
+                if dom == 22 {
+                    storm_exit = Some(exit);
+                }
+                if dom == 21 {
+                    writer_exit = Some(exit);
+                }
+                mm::user::destroy_user(k, pool, dom);
+                let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+            settled += 1;
+            if settled > 16 {
+                line(
+                    out,
+                    &["[P2-1] KERNEL BUG: the storm drain will not settle; halting"],
+                );
+                hw::halt_forever();
+            }
+        }
+        storm_ok_all &= matches!(storm_exit, Some(ExitKind::Exited(0)));
+        writer_ok_all &= matches!(writer_exit, Some(ExitKind::Exited(0)));
+        if crate::sched::preempt::window_ticks() > window0 {
+            break; // the seam was exercised — no retry needed
+        }
+    } // the storm rounds
 
     /// The exit's printable code: Exited(c) as c, a fault as 200+vector
     /// (a fault IS a failed self-check here — these blobs touch
@@ -5151,33 +5177,35 @@ fn p2_1_sysstorm_step<const N: usize>(
         }
     }
 
-    // (d) the round report + the seam's counters.
+    // (d) the round report + the seam's counters (cumulative across
+    // the rounds; the exit codes are the LAST round's).
     let window_ticks = crate::sched::preempt::window_ticks() - window0;
     let before = crate::sched::preempt::window_before_swapgs();
     let after = crate::sched::preempt::window_after_swapgs();
     let stale_drops = crate::sched::preempt::stale_drops() - stale0;
     let ticks = crate::sched::preempt::ticks() - ticks0;
     {
+        let mut b0 = [0u8; 20];
         let mut b1 = [0u8; 20];
         let mut b2 = [0u8; 20];
         line(
             out,
             &[
-                "[P2-1] sysstorm round 1: storm_exit=",
+                "[P2-1] sysstorm round ",
+                strutil::dec(rounds, &mut b0),
+                ": storm_exit=",
                 strutil::dec(exit_code_of(&storm_exit), &mut b1),
                 " writer_exit=",
                 strutil::dec(exit_code_of(&writer_exit), &mut b2),
                 if window_ticks > 0 {
-                    " — the entry window WAS exercised this round"
+                    " — the entry window WAS exercised (this round or an earlier one)"
                 } else {
-                    " — the entry window was NOT exercised this round (INCONCLUSIVE)"
+                    " — the entry window was NOT exercised (INCONCLUSIVE)"
                 },
             ],
         );
     }
-    if matches!(storm_exit, Some(ExitKind::Exited(0)))
-        && matches!(writer_exit, Some(ExitKind::Exited(0)))
-    {
+    if storm_ok_all && writer_ok_all {
         line(
             out,
             &["[P2-1] sysstorm round 1: storm_exit=0 writer_exit=0 user_state=intact (callee-saved canaries + 32 stack sentinels + rsp — verified by the domain itself; exit 0 only if every check passed)"],
@@ -5229,6 +5257,7 @@ fn p2_1_sysstorm_step<const N: usize>(
     {
         let (iretq, sysretq) = crate::sched::context::handover_resume_counts();
         let mut b0 = [0u8; 20];
+        let mut b0b = [0u8; 20];
         let mut b1 = [0u8; 20];
         let mut b2 = [0u8; 20];
         let mut b3 = [0u8; 20];
@@ -5240,8 +5269,10 @@ fn p2_1_sysstorm_step<const N: usize>(
         line(
             out,
             &[
-                "[P2-1] sysstorm result: rounds=1 yields=",
-                strutil::dec(STORM_YIELDS, &mut b0),
+                "[P2-1] sysstorm result: rounds=",
+                strutil::dec(rounds, &mut b0),
+                " yields=",
+                strutil::dec(STORM_YIELDS * rounds, &mut b0b),
                 " ticks=",
                 strutil::dec(ticks, &mut b1),
                 " window_ticks=",
@@ -5276,19 +5307,13 @@ fn p2_1_sysstorm_step<const N: usize>(
             ],
         );
     }
-    let pass = failed == 0
-        && matches!(storm_exit, Some(ExitKind::Exited(0)))
-        && matches!(writer_exit, Some(ExitKind::Exited(0)))
-        && window_ticks >= 1
-        && switches >= 2;
+    let pass = failed == 0 && storm_ok_all && writer_ok_all && window_ticks >= 1 && switches >= 2;
     if pass {
         line(
             out,
             &["[VERDICT] P2-1 ENTRY-SEAM: PASS — ticks live through the syscall storm, every entry-window tick kept on IST6 (no switch, no user-stack write), no CPL0 halt, user state intact; the ADR-0019 delivery windows run with the timer unmasked (their ticks kept) — no pause_ticks anywhere in the kernel"],
         );
-    } else if matches!(storm_exit, Some(ExitKind::Exited(0)))
-        && matches!(writer_exit, Some(ExitKind::Exited(0)))
-    {
+    } else if storm_ok_all && writer_ok_all {
         line(
             out,
             &["[VERDICT] P2-1 ENTRY-SEAM: INCONCLUSIVE — the domains exited clean but the entry window was not exercised this round, or a counter is short; rerun"],
