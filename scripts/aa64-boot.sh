@@ -29,6 +29,12 @@
 #                  each IAR-acknowledged + EOIR-ended, the origin
 #                  split from SPSR_EL1.M (0 = EL0t, 5 = EL1h) — the
 #                  IRQ path live at BOTH levels
+#   8. SMP/P2-4    -smp 2: PSCI 0.2 CPU_ON (HVC) wakes core 1 into a
+#                  trampoline (the EL2->EL1 drop, its own stack, the
+#                  shared tables on its own sysregs, its own VBAR);
+#                  per-core GIC banks + its own CNTP (2 ticks); the
+#                  IPI round trip through GICD_SGIR (SGI 1 out, SGI 2
+#                  back); the join, then core 0 exits
 #
 # Build path: rustc's bundled LLVM (no aarch64 binutils exist here,
 # none needed) + rust-lld. The full story (and the four live-found
@@ -56,7 +62,7 @@ rustc --edition 2021 --crate-name aa64_boot --crate-type=lib --emit=obj \
 
 OUT=/tmp/aa64-boot.out
 rm -f "$OUT"
-timeout 60 "$QEMU" -M virt,virtualization=on,gic-version=2 -cpu cortex-a57 -m 1G -nographic \
+timeout 60 "$QEMU" -M virt,virtualization=on,gic-version=2 -cpu cortex-a57 -m 1G -smp 2 -nographic \
       -nic none -semihosting -kernel target/aa64-boot.elf > "$OUT" 2>&1
 qrc=$?
 if [ $qrc -ne 0 ]; then
@@ -101,6 +107,19 @@ aa64_from_el0="$(sed -n 's/^.*from EL0: 0x\([0-9a-f]*\).*$/\1/p' "$OUT" | head -
 if [ -z "$aa64_from_el0" ] || [ "$aa64_from_el0" = "0" ]; then
   echo "AA64 BOOT: FAIL — no tick was serviced FROM EL0 (witness=0 — the tick-through-user proof did not fire)"; ok=0
 fi
+# P2-4: proof 8 — the SMP foundation.
+grep -qF "[AA64] psci: CPU_ON returned 0x0000000000000000" "$OUT" \
+  || { echo "AA64 BOOT: FAIL — the PSCI CPU_ON SUCCESS marker missing"; ok=0; }
+grep -qF "[AA64] core1: alive at EL1, MMU on" "$OUT" \
+  || { echo "AA64 BOOT: FAIL — the core1-alive marker missing"; ok=0; }
+grep -qF "[AA64] core1: SGI 1 received" "$OUT" \
+  || { echo "AA64 BOOT: FAIL — the core1 IPI-receive marker missing"; ok=0; }
+grep -qF "[AA64] IPI: core0 -> core1 (SGI 1) and back (SGI 2) - the round trip complete" "$OUT" \
+  || { echo "AA64 BOOT: FAIL — the IPI round-trip marker missing"; ok=0; }
+grep -qF "[AA64] core1 ticks: 0x0000000000000002" "$OUT" \
+  || { echo "AA64 BOOT: FAIL — the core1 ticks marker missing"; ok=0; }
+grep -qF "[AA64] SMP: 2 cores live" "$OUT" \
+  || { echo "AA64 BOOT: FAIL — the SMP composite marker missing"; ok=0; }
 grep -qF "[AA64] semihosting SYS_EXIT" "$OUT" \
   || { echo "AA64 BOOT: FAIL — the exit marker missing"; ok=0; }
 if grep -qF "ERROR" "$OUT"; then
@@ -111,6 +130,7 @@ if [ $ok -eq 1 ]; then
   echo "AA64 BOOT: PASS — demand map: abort -> install -> retry -> VA!=PA readback, exit 0"
   echo "AA64 BOOT: PASS — P2-3: the EL0 round trip (canary + x0-x3 witnesses + svc #0x43/#0x44)"
   echo "AA64 BOOT: PASS — P2-3: the timer through the GICv2 at both levels (from EL0: 0x$aa64_from_el0)"
+  echo "AA64 BOOT: PASS — P2-4: the PSCI wake + the per-core MMU/GIC/timer + the IPI round trip (2 cores)"
 else
   cat "$OUT"
   exit 1

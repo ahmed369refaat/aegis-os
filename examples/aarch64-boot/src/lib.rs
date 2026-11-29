@@ -60,6 +60,20 @@
 //!     acknowledged (IAR) and ended (EOIR), the origin split read
 //!     from SPSR_EL1.M at entry (0 = EL0t, 5 = EL1h) — the IRQ path
 //!     live at BOTH levels.
+//!  8. **The SMP foundation (P2-4)**: PSCI 0.2 `CPU_ON` (the SMC
+//!     conduit — with `virtualization=on` the guest owns EL2 and
+//!     QEMU's virt routes PSCI through SMC; an HVC would belong to
+//!     the guest's own EL2 vectors — the P1-4 dead-end, explained)
+//!     wakes core 1 into a trampoline that mirrors the boot stub
+//!     (the EL2→EL1 drop, `spsel #1`, ITS OWN stack) then joins with
+//!     the shared tables on its own sysregs, its own VBAR, its OWN
+//!     banked GIC state (the CPU interface + the SGI/PPI enables are
+//!     per-core banks: core 0's enables said nothing about core 1's),
+//!     and its OWN CNTP (the physical timer is per-core hardware).
+//!     The IPI round trip: core 0 writes GICD_SGIR (SGI 1, core 1 in
+//!     the target list) → core 1's vector → its own IAR → the reply
+//!     SGI 2 → core 0's vector. Two ticks land on core 1's own timer,
+//!     the cores join, core 0 exits the machine.
 //!
 //! Exit: semihosting SYS_EXIT (ADP_Stopped_ApplicationExit → QEMU
 //! exits 0); the gate REQUIRES the exit — a hang fails.
@@ -79,9 +93,11 @@
 use core::arch::{asm, global_asm};
 use core::ptr::{read_volatile, write_volatile};
 
-// P2-3: the EL0 entry point (the global_asm label below).
+// P2-3: the EL0 entry point; P2-4: the secondary core's trampoline
+// (the global_asm labels below).
 extern "C" {
     fn el0_code();
+    fn core1_entry();
 }
 
 // ── the boot stub + the vector table (AArch64 asm) ──────────────────
@@ -458,6 +474,61 @@ EL0_TICK_WITNESS: .quad 0
 "#,
 );
 
+global_asm!(
+    r#"
+    /* P2-4: the secondary core's trampoline. PSCI CPU_ON enters here
+     * at the board's boot EL (EL2 with virtualization=on — the same
+     * handoff core 0 got), the MMU OFF, at this PHYSICAL address (the
+     * image is linked identity: PA == VA). The drop mirrors the boot
+     * stub exactly — the HCR write first (the RW=0 reset trap), then
+     * SPSR/ELR + eret. At EL1: the SP bank discipline (spsel #1 — the
+     * P2-3 finding), THIS core's own stack (a shared stack is a data
+     * race by construction), its own VBAR, then the Rust init — which
+     * runs with the MMU off (identity: the same code path works) and
+     * calls mmu_on() to light the SHARED tables on this core's own
+     * sysregs. NO .bss zeroing here: the tables and statics are core
+     * 0's work (CPU_ON was called long after they were built);
+     * re-zeroing would wipe the primary's state mid-run. */
+    .section .text.core1, "ax"
+    .globl core1_entry
+core1_entry:
+    mrs x19, CurrentEL
+    lsr x19, x19, #2
+    cmp x19, #2
+    b.ne 1f
+    mov x0, #(1 << 31)
+    msr hcr_el2, x0
+    isb
+    mov x0, #0x3c5
+    msr spsr_el2, x0
+    adr x0, core1_el1
+    msr elr_el2, x0
+    eret
+1:  /* EL1 direct — the same shape as the stub's 4: */
+core1_el1:
+    msr spsel, #1
+    ldr x0, =__core1_stack_top
+    mov sp, x0
+    adr x0, vectors
+    msr vbar_el1, x0
+    isb
+    bl core1_init
+3:  wfe
+    b 3b
+
+    /* The secondary's own stack — 32 KiB, its own region in .bss.
+     * The .bss.* glob keeps it NOLOAD in the kernel's region. */
+    .section .bss.core1stack, "aw", %nobits
+    .balign 16
+    .globl __core1_stack
+__core1_stack:
+    .space 0x8000
+    .globl __core1_stack_top
+__core1_stack_top:
+    .section .text                 /* restore: the state must not leak */
+"#,
+);
+
 // ── the UART (PL011) ────────────────────────────────────────────────
 
 const UART: *mut u8 = 0x0900_0000 as *mut u8;
@@ -476,11 +547,61 @@ fn uart_write(s: &[u8]) {
     }
 }
 
+/// The shared-UART lock (P2-4): a test-and-set spin lock, LDXR/STXR
+/// with the barrier discipline. Found live: without it the CPU_ON
+/// return marker (core 0) and core 1's "alive" marker printed ON TOP
+/// of each other — two cores, one UART, a byte-wise interleave that
+/// garbled both lines. The handshake still sequences WHO prints WHEN;
+/// this lock sequences the BYTES.
+static mut UART_LOCK: u64 = 0;
+
+/// Acquire the UART lock: LDXR the word, spin (yield) while held,
+/// STXR the claim — the status in w1, the architectural W form the
+/// templated operand could not name — retry if the exclusive was
+/// lost, DMB before the guarded writes. One asm block: the whole
+/// dance is a single instruction sequence the compiler cannot split.
+fn uart_lock() {
+    // SAFETY: the lock word is our static; LDXR/STXR is the
+    // architectural exclusive pair; x0/x1/x2/x3 are declared as the
+    // block's operands, the template names their register views.
+    unsafe {
+        asm!(
+            "2: ldxr x2, [x0]",
+            "   cbnz x2, 1f",
+            "   stxr w1, x3, [x0]",
+            "   cbnz w1, 2b",
+            "   dmb ish",
+            "   b 3f",
+            "1: yield",
+            "   b 2b",
+            "3:",
+            in("x0") (&raw mut UART_LOCK) as *mut u64,
+            in("x3") 1u64,
+            lateout("x1") _,
+            lateout("x2") _,
+        );
+    }
+}
+
+/// Release: the barrier orders the guarded writes before the flag's
+/// clear, then the plain store.
+fn uart_unlock() {
+    // SAFETY: only the holder calls this.
+    unsafe {
+        asm!("dmb ish");
+        write_volatile(&raw mut UART_LOCK, 0);
+    }
+}
+
+/// One marker, atomically: the lock makes the whole line (bytes +
+/// the newline) indivisible across the two cores.
 fn line(parts: &[&[u8]]) {
+    uart_lock();
     for p in parts {
         uart_write(p);
     }
     uart_write(b"\r\n");
+    uart_unlock();
 }
 
 /// `0x` + 16 lowercase hex digits — the only number format this boot
@@ -546,6 +667,131 @@ const EL0_TICK_WITNESS: *mut u64 = (0xC000_2018 - EL0_ALIAS_SHIFT) as *mut u64;
 static mut TICKS: u64 = 0;
 static mut TICKS_FROM_EL0: u64 = 0;
 static mut TICKS_FROM_EL1: u64 = 0;
+
+// ── P2-4: the SMP state ─────────────────────────────────────────────
+
+/// Set by core 1 once its GIC/timer/vector state is up (AFTER its
+/// "alive" marker: core 0 stays silent while core 1 prints).
+static mut CORE1_READY: u64 = 0;
+/// Set by the IRQ handler when SGI 1 (core0 → core1) lands.
+static mut IPI_CORE1_RX: u64 = 0;
+/// Set by the IRQ handler when SGI 2 (core1 → core0) lands.
+static mut IPI_CORE0_RX: u64 = 0;
+/// Core 1's own-timer tick count (its CNTP is per-core hardware).
+static mut CORE1_TICKS: u64 = 0;
+/// Set by core 1 when its proofs are done: core 0's join wait.
+static mut CORE1_DONE: u64 = 0;
+/// The IPI round trip's SGI INTIDs: out (core0→core1) and back.
+const SGI_OUT: u32 = 1;
+const SGI_BACK: u32 = 2;
+/// Core 1's tick target.
+const CORE1_TICK_TARGET: u64 = 2;
+/// GICD_SGIR (byte 0xF00): [3:0] the SGI INTID, [23:16] the target
+/// list (one bit per CPU), [25:24] the filter (0 = use the list).
+const GICD_SGIR: usize = 0xF00 / 4;
+/// PSCI 0.2 FN_CPU_ON — 0x84000003 — through the **SMC conduit**.
+/// Two live findings folded into this one constant: (a) the conduit —
+/// with `virtualization=on` the guest OWNS EL2, and QEMU's virt then
+/// routes PSCI through SMC (machvirt's `else if (vms->virt) SMC`); an
+/// HVC from EL1 belongs to the GUEST's own EL2 vectors, the empty
+/// boot ROM here — the trap landed at 0x200 and the core spun in an
+/// exception/udf loop at EL2, the exact P1-4 dead-end signature,
+/// reproduced live before the one-word fix. (b) the function ID —
+/// the first cut used 0x84000008, which is **SYSTEM_OFF**: QEMU
+/// exited cleanly (rc=0, no exit marker!) at the "CPU_ON" call — the
+/// machine powered itself off mid-proof.
+const PSCI_CPU_ON: u64 = 0x8400_0003;
+
+/// Send an SGI: `intid` to the CPU list (one bit per core).
+fn sgi_send(intid: u32, target_list: u32) {
+    // SAFETY: the distributor's SGI register at its fixed address;
+    // the write latches the software-generated interrupt.
+    unsafe {
+        let v = (intid & 0xF) | ((target_list & 0xFF) << 16);
+        write_volatile(GICD.add(GICD_SGIR), v);
+    }
+}
+
+/// This core's index from MPIDR (Aff0) — 0 or 1 on `-smp 2`.
+fn core_index() -> u64 {
+    let m: u64;
+    // SAFETY: MPIDR_EL1 is a read-only identification register.
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) m) };
+    m & 0xFF
+}
+
+/// PSCI 0.2 CPU_ON through the HVC conduit: x0 the function ID,
+/// x1 the target's MPIDR, x2 the PHYSICAL entry, x3 the context id
+/// (core 1 prints it — the argument flow is part of the proof).
+/// PSCI 0.2 FN_VERSION — the harmless probe: distinguishes a broken
+/// conduit (no return at all) from a CPU_ON-specific rejection (an
+/// error code in x0).
+const PSCI_VERSION: u64 = 0x8400_0000;
+
+fn psci_call0(fn_id: u64) -> u64 {
+    let ret: u64;
+    // SAFETY: the PSCI register contract — x0 in/out, x4-x17
+    // clobbered.
+    unsafe {
+        asm!(
+            "smc #0",
+            in("x0") fn_id,
+            lateout("x0") ret,
+            lateout("x1") _,
+            lateout("x2") _,
+            lateout("x3") _,
+            lateout("x4") _,
+            lateout("x5") _,
+            lateout("x6") _,
+            lateout("x7") _,
+            lateout("x8") _,
+            lateout("x9") _,
+            lateout("x10") _,
+            lateout("x11") _,
+            lateout("x12") _,
+            lateout("x13") _,
+            lateout("x14") _,
+            lateout("x15") _,
+            lateout("x16") _,
+            lateout("x17") _,
+        );
+    }
+    ret
+}
+
+fn psci_cpu_on(target_mpidr: u64, entry_pa: u64) -> u64 {
+    let ret: u64;
+    // SAFETY: the PSCI register contract — x0-x3 in, x0 out, and
+    // x4-x17 clobbered by the call.
+    unsafe {
+        asm!(
+            "smc #0",
+            in("x0") PSCI_CPU_ON,
+            in("x1") target_mpidr,
+            in("x2") entry_pa,
+            in("x3") 0xAA64_C0DEu64,
+            lateout("x0") ret,
+            lateout("x1") _,
+            lateout("x2") _,
+            lateout("x3") _,
+            lateout("x4") _,
+            lateout("x5") _,
+            lateout("x6") _,
+            lateout("x7") _,
+            lateout("x8") _,
+            lateout("x9") _,
+            lateout("x10") _,
+            lateout("x11") _,
+            lateout("x12") _,
+            lateout("x13") _,
+            lateout("x14") _,
+            lateout("x15") _,
+            lateout("x16") _,
+            lateout("x17") _,
+        );
+    }
+    ret
+}
 
 // The GICv2 on the virt board (`-M virt,gic-version=2`): the
 // distributor + the CPU interface, both inside the device block.
@@ -899,6 +1145,77 @@ pub extern "C" fn kmain(entry_el: u64) -> ! {
     }
 }
 
+/// The secondary core's Rust bring-up (P2-4). Runs at EL1h with the
+/// MMU off (identity — the same code path works), on its own stack.
+/// The order: the shared tables on THIS core's own sysregs (mmu_on —
+/// the descriptor writes are idempotent, the sysregs are per-core),
+/// THIS core's banked GIC state (the CPU interface + the SGI/PPI
+/// enables live in per-core banks — core 0's enables said nothing
+/// about core 1's), its own CNTP, then the handshake: READY (after
+/// the marker), wait for the SGI, reply, wait for the ticks, DONE,
+/// park. Core 0 is silent while this core prints (the handshake
+/// sequences the shared UART).
+#[no_mangle]
+extern "C" fn core1_init() -> ! {
+    mmu_on();
+    // SAFETY: this core's banked GIC state + its own timer + the
+    // handshake flags.
+    unsafe {
+        // The group map + the enables: the SGIs (bits 1,2) + the
+        // timer PPI (bit 30) in THIS core's bank of the private
+        // registers (core 0's writes touched core 0's bank only).
+        let mut gr = read_volatile(GICD.add(GICD_IGROUPR0));
+        gr |= (1 << SGI_OUT) | (1 << SGI_BACK) | (1 << TIMER_INTID);
+        write_volatile(GICD.add(GICD_IGROUPR0), gr);
+        let mut en = read_volatile(GICD.add(GICD_ISENABLER0));
+        en |= (1 << SGI_OUT) | (1 << SGI_BACK) | (1 << TIMER_INTID);
+        write_volatile(GICD.add(GICD_ISENABLER0), en);
+        // The per-core CPU interface: PMR + the two gates (the P2-3
+        // EnableGrp1/AckCtl finding — each core's interface starts at
+        // its own reset, disabled).
+        write_volatile(GICC.add(GICC_PMR), 0xFF);
+        write_volatile(GICC.add(GICC_CTLR), 0b111);
+        // This core's OWN CNTP: the same 1-ms shape.
+        asm!("msr cntp_ctl_el0, {x}", x = in(reg) 0u64);
+        let ct: u64;
+        asm!("mrs {}, cntpct_el0", out(reg) ct);
+        let delta = tick_delta();
+        asm!("msr cntp_cval_el0, {x}", x = in(reg) ct + delta);
+        asm!("msr cntp_ctl_el0, {x}", x = in(reg) 1u64);
+        // Unmask: the SGIs and the ticks deliver from here.
+        asm!("msr daifclr, #0xf");
+    }
+    line(&[b"[AA64] core1: alive at EL1, MMU on (the shared tables), its own stack + VBAR, its GIC bank up, its CNTP armed"]);
+    // SAFETY: the handshake flag, set AFTER the marker (the UART is
+    // shared; core 0 stays silent until this core is done printing).
+    unsafe { write_volatile(&raw mut CORE1_READY, 1) };
+    // The IPI receive: spin until core 0's SGI lands — the vector ran
+    // on THIS core (its own VBAR), the handler acknowledged on THIS
+    // core's own CPU interface.
+    while unsafe { read_volatile(&raw const IPI_CORE1_RX) } == 0 {
+        // SAFETY: a yield hint.
+        unsafe { asm!("yield") };
+    }
+    line(&[b"[AA64] core1: SGI 1 received (its own vector, its own IAR) - replying with SGI 2"]);
+    // SAFETY: the reply — core 0 is the only bit in the list.
+    sgi_send(SGI_BACK, 0x1);
+    // The ticks: this core's own timer, through its own handler path.
+    while unsafe { read_volatile(&raw const CORE1_TICKS) } < CORE1_TICK_TARGET {
+        unsafe { asm!("yield") };
+    }
+    line(&[
+        b"[AA64] core1 ticks: ",
+        &hex(CORE1_TICK_TARGET),
+        b" through its OWN CNTP (the per-core timer hardware)",
+    ]);
+    // SAFETY: the join flag, after the last marker.
+    unsafe { write_volatile(&raw mut CORE1_DONE, 1) };
+    // SAFETY: park — wfe forever; core 0 exits the machine.
+    loop {
+        unsafe { asm!("wfe") };
+    }
+}
+
 /// The kernel continuation — proof 6's tail + proof 7. The `svc #0x44`
 /// handler pointed ELR_EL1 here with SPSR_EL1 = EL1h/DAIF-masked (the
 /// masked-kernel discipline resumes), and the vector's `eret` landed
@@ -973,6 +1290,54 @@ extern "C" fn el0_returned() -> ! {
         &hex(witness),
         b") - the IRQ path live at both levels",
     ]);
+
+    // Proof 8 (P2-4): the SMP foundation — wake core 1 through PSCI,
+    // then the IPI round trip, then the join. The VERSION probe runs
+    // FIRST: a harmless call that proves the conduit's round trip
+    // before anything depends on it.
+    {
+        let ver = psci_call0(PSCI_VERSION);
+        line(&[
+            b"[AA64] psci: VERSION returned ",
+            &hex(ver),
+            b" (the conduit probe)",
+        ]);
+        let entry: unsafe extern "C" fn() = core1_entry;
+        let pa = entry as usize as u64;
+        line(&[
+            b"[AA64] smp: CPU_ON(core 1, mpidr 0x1) via PSCI smc, entry=",
+            &hex(pa),
+        ]);
+        let rc = psci_cpu_on(1, pa);
+        line(&[
+            b"[AA64] psci: CPU_ON returned ",
+            &hex(rc),
+            b" (0 = SUCCESS, else the PSCI error code)",
+        ]);
+        // SAFETY: unmask for the reply SGI (core 0's ticks are done).
+        unsafe { asm!("msr daifclr, #0xf") };
+        // Core 1 prints its own markers between the handshake points —
+        // core 0 stays silent while it does (the shared UART).
+        while unsafe { read_volatile(&raw const CORE1_READY) } == 0 {
+            // SAFETY: a yield hint.
+            unsafe { asm!("yield") };
+        }
+        line(&[b"[AA64] smp: core 1 ready - sending SGI 1 (the IPI out)"]);
+        // SAFETY: the SGI write — core 1 is the only bit in the list.
+        sgi_send(SGI_OUT, 0x2);
+        // The reply leg: core 1's SGI 2 lands on THIS core's vector.
+        while unsafe { read_volatile(&raw const IPI_CORE0_RX) } == 0 {
+            unsafe { asm!("yield") };
+        }
+        line(&[b"[AA64] IPI: core0 -> core1 (SGI 1) and back (SGI 2) - the round trip complete"]);
+        // The join: core 1's ticks (it prints its own markers).
+        while unsafe { read_volatile(&raw const CORE1_DONE) } == 0 {
+            unsafe { asm!("yield") };
+        }
+        // SAFETY: re-mask — every proof is done.
+        unsafe { asm!("msr daifset, #0xf") };
+        line(&[b"[AA64] SMP: 2 cores live - the PSCI wake, the per-core MMU/GIC/timer, the IPI round trip"]);
+    }
 
     // The exit: semihosting SYS_EXIT, reason ADP_Stopped_ApplicationExit.
     line(&[b"[AA64] semihosting SYS_EXIT"]);
@@ -1123,7 +1488,37 @@ extern "C" fn irq_handler() {
     // SAFETY: the GIC registers at their fixed virt addresses; the
     // counters are ours.
     let iar = unsafe { read_volatile(GICC.add(GICC_IAR)) };
-    if iar & 0x3FF == TIMER_INTID {
+    let intid = iar & 0x3FF;
+    if intid == SGI_OUT || intid == SGI_BACK {
+        // P2-4: the IPI round trip — either core's vector can land
+        // here (the GIC routed the SGI to its target list); the INTID
+        // says which leg. The acknowledge happened on THIS core's own
+        // CPU interface; the EOIR ends it here.
+        // SAFETY: our flags + the interface register.
+        unsafe {
+            if intid == SGI_OUT {
+                write_volatile(&raw mut IPI_CORE1_RX, 1);
+            } else {
+                write_volatile(&raw mut IPI_CORE0_RX, 1);
+            }
+            write_volatile(GICC.add(GICC_EOIR), iar);
+        }
+    } else if intid == TIMER_INTID && core_index() == 1 {
+        // P2-4: core 1's OWN timer — the CNTP registers and the CPU
+        // interface are per-core hardware; the counters are too.
+        // SAFETY: same discipline as the core-0 path, this core's.
+        unsafe {
+            asm!("msr cntp_ctl_el0, {x}", x = in(reg) 0u64);
+            write_volatile(
+                &raw mut CORE1_TICKS,
+                read_volatile(&raw const CORE1_TICKS) + 1,
+            );
+            if read_volatile(&raw const CORE1_TICKS) < CORE1_TICK_TARGET {
+                timer_rearm();
+            }
+            write_volatile(GICC.add(GICC_EOIR), iar);
+        }
+    } else if intid == TIMER_INTID {
         unsafe {
             // Mask + disable the timer FIRST (the line drops — no
             // re-latch under level semantics), then count, then
