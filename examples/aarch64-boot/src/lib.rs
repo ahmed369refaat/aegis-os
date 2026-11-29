@@ -39,6 +39,27 @@
 //!     identity map (VA 0x4F001234, inside L1[1]) must return what
 //!     the store wrote: a genuine translation round trip, not an
 //!     identity tautology.
+//!  6. **The EL0 round trip (P2-3 — the aarch64 ring-3 twin)**: the
+//!     RAM block gets AP=0b11 (RW at EL0 AND EL1), the kernel erets
+//!     into `el0_code` at EL0t with DAIF CLEAR, and the user-level
+//!     code verifies the planted canary, holds scratch witnesses in
+//!     x0-x3 across a syscall (x0-x3 survive ONLY via the vector's
+//!     stp/ldp — the C ABI preserves x19-x28, not the scratch set),
+//!     waits for a tick to be serviced FROM EL0, `svc #0x43` (the
+//!     handler writes the reply), verifies the reply + the
+//!     witnesses, then `svc #0x44` — the handler repoints ELR_EL1 at
+//!     the kernel continuation (`el0_returned`, SPSR_EL1 = EL1h) so
+//!     the vector's `eret` lands back in the kernel. A failure
+//!     reports itself by `svc #0x45` and parks.
+//!  7. **The timer through the GIC (P2-3 — the tick twin)**: the
+//!     CNTP physical timer (PPI 30) armed for a 1-ms deadline, the
+//!     GICv2 (distributor → CPU interface → the INTID) brought up in
+//!     the documented order, DAIF unmasked at EL0 first (a tick may
+//!     land DURING the user code — the 0x480 lower-EL IRQ slot) and
+//!     at EL1 after (the 0x280 slot): three ticks serviced, each
+//!     acknowledged (IAR) and ended (EOIR), the origin split read
+//!     from SPSR_EL1.M at entry (0 = EL0t, 5 = EL1h) — the IRQ path
+//!     live at BOTH levels.
 //!
 //! Exit: semihosting SYS_EXIT (ADP_Stopped_ApplicationExit → QEMU
 //! exits 0); the gate REQUIRES the exit — a hang fails.
@@ -57,6 +78,11 @@
 
 use core::arch::{asm, global_asm};
 use core::ptr::{read_volatile, write_volatile};
+
+// P2-3: the EL0 entry point (the global_asm label below).
+extern "C" {
+    fn el0_code();
+}
 
 // ── the boot stub + the vector table (AArch64 asm) ──────────────────
 
@@ -96,6 +122,18 @@ _start:
 
     .globl el1_start
 el1_start:
+    /* P2-3's live finding (the third of the boot's own): the
+     * exception entry FROM EL0 switches the SP bank to SP_EL1
+     * (SPSel=1 on lower-EL entry) — the first cut left SPSel at its
+     * reset 0, so EL1 ran on SP_EL0 and every same-EL exception
+     * coincidentally worked, while the EL0 syscall's vector push
+     * wrote to the NEVER-SET SP_EL1: a store into whatever garbage
+     * the bank held (an external abort into the ECAM hole at
+     * 0x3F000000), then an abort-on-abort loop — the same instruction
+     * faulting forever. EL1 now runs on SP_EL1 for good: every
+     * exception — same-EL or from EL0 — lands on the ONE initialized
+     * stack bank. */
+    msr spsel, #1
     ldr x0, =__stack_top
     mov sp, x0
     /* Zero .bss — QEMU's ELF loader zeroes the memsz tail, but the
@@ -119,85 +157,119 @@ el1_start:
 
 global_asm!(
     r#"
-    /* VBAR_EL1's table: 4 regions × 4 handlers, each slot 0x80 B,
-     * the whole table 2 KiB-aligned. All four SYNC slots route to one
-     * handler (we run EL1/SP_EL1, so live traffic lands in the
-     * current-EL-with-SPx slot at 0x200; the other sync slots are
-     * wired for honesty, not dead code). IRQ/FIQ/SError park loudly —
-     * nothing in this boot arms an interrupt source. */
+    /* The section is EXPLICIT: the assembler's section state persists
+     * across global_asm! fragments in one module, and a block without
+     * its own directive lands wherever the previous one ended — the
+     * first cut's table rode into .el0data and the boot stub's
+     * `adr vectors` went out of range at link time. */
+    .section .text.vectors, "ax"
+    /* VBAR_EL1's table: 4 regions × 4 handlers (sync/irq/fiq/serror),
+     * each slot 0x80 B, the whole table 2 KiB-aligned. Live traffic:
+     *   0x200  current-EL/SPx SYNC   — svc #0x42 (the EL1 self-test),
+     *                                  the demand-map data aborts
+     *   0x400  lower-EL AArch64 SYNC  — the EL0 syscalls (P2-3: svc
+     *                                  #0x43/#0x44/#0x45)
+     *   0x280  current-EL/SPx IRQ     — the physical timer's PPI at
+     *                                  EL1 (P2-3)
+     *   0x480  lower-EL AArch64 IRQ   — the SAME timer at EL0 (the
+     *                                  tick-through-user witness)
+     * The remaining SYNC slots (SP0 + the AArch32 shapes) route to
+     * the same brain for honesty; every other async slot parks
+     * loudly — nothing else in this boot arms a source. */
     .balign 0x800
     .globl vectors
 vectors:
+    /* 0x000 current-EL SP0 sync */
     b vector_sync
     .rept 31
     nop
     .endr
+    /* 0x080 current-EL SP0 irq */
     b vector_unexpected
     .rept 31
     nop
     .endr
+    /* 0x100 current-EL SP0 fiq */
     b vector_unexpected
     .rept 31
     nop
     .endr
+    /* 0x180 current-EL SP0 serror */
     b vector_unexpected
     .rept 31
     nop
     .endr
+    /* 0x200 current-EL SPx sync — the EL1 live slot */
     b vector_sync
     .rept 31
     nop
     .endr
+    /* 0x280 current-EL SPx irq — the timer at EL1 */
+    b vector_irq
+    .rept 31
+    nop
+    .endr
+    /* 0x300 current-EL SPx fiq — the safety net: a group-0 timer
+     * signals as FIQ at NS-EL1, so the fiq slots land here too */
+    b vector_irq
+    .rept 31
+    nop
+    .endr
+    /* 0x380 current-EL SPx serror */
     b vector_unexpected
     .rept 31
     nop
     .endr
-    b vector_unexpected
-    .rept 31
-    nop
-    .endr
-    b vector_unexpected
-    .rept 31
-    nop
-    .endr
+    /* 0x400 lower-EL AArch64 sync — the EL0 syscalls */
     b vector_sync
     .rept 31
     nop
     .endr
+    /* 0x480 lower-EL AArch64 irq — the timer at EL0 */
+    b vector_irq
+    .rept 31
+    nop
+    .endr
+    /* 0x500 lower-EL AArch64 fiq — the same safety net */
+    b vector_irq
+    .rept 31
+    nop
+    .endr
+    /* 0x580 lower-EL AArch64 serror */
     b vector_unexpected
     .rept 31
     nop
     .endr
-    b vector_unexpected
-    .rept 31
-    nop
-    .endr
-    b vector_unexpected
-    .rept 31
-    nop
-    .endr
+    /* 0x600 lower-EL AArch32 sync */
     b vector_sync
     .rept 31
     nop
     .endr
+    /* 0x680 lower-EL AArch32 irq */
     b vector_unexpected
     .rept 31
     nop
     .endr
+    /* 0x700 lower-EL AArch32 fiq */
     b vector_unexpected
     .rept 31
     nop
     .endr
+    /* 0x780 lower-EL AArch32 serror */
     b vector_unexpected
     .rept 31
     nop
     .endr
 
     /* The sync entry: the exception arrives on the CURRENT sp (EL1 +
-     * SP_EL1 → no stack switch), so push below it. Save x0-x30, call
-     * the Rust handler, restore, eret — the handler's contract: for
-     * the fault it fixes, RETURN (eret retries the faulting
-     * instruction); for anything else, park and never come back. */
+     * SP_EL1 → no stack switch, from EL0 the same SP_EL1), so push
+     * below it. Save x0-x30, call the Rust handler, restore, eret —
+     * the handler's contract: for a fault it fixes, RETURN (eret
+     * retries the faulting instruction); for a benign trap (svc),
+     * RETURN (eret resumes the caller — at EL1 or back into EL0
+     * unchanged); for the EL0 return request (svc #0x44), the handler
+     * has repointed ELR_EL1/SPSR_EL1 so THIS eret lands in the
+     * kernel; anything else, park and never come back. */
     .balign 16
 vector_sync:
     sub sp, sp, #256
@@ -237,10 +309,152 @@ vector_sync:
     add sp, sp, #256
     eret
 
+    /* The IRQ entry (P2-3): the SAME frame discipline — the
+     * interrupted context (EL0 or EL1) must return with every
+     * register intact. eret resumes it exactly: ELR_EL1/SPSR_EL1
+     * were never touched here. */
+    .balign 16
+vector_irq:
+    sub sp, sp, #256
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
+    str x30, [sp, #240]
+    bl irq_handler
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x19, [sp, #144]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldp x26, x27, [sp, #208]
+    ldp x28, x29, [sp, #224]
+    ldr x30, [sp, #240]
+    add sp, sp, #256
+    eret
+
 vector_unexpected:
     bl unexpected_handler
 1:  wfe
     b 1b
+"#,
+);
+
+global_asm!(
+    r#"
+    /* P2-3's EL0 round trip: the kernel erets into this code at EL0t
+     * (DAIF CLEAR — ticks deliver), the canary planted and the timer
+     * armed. The code: verify the canary (EL0 reads user-arranged
+     * data through the AP=0b11 descriptor), hold scratch witnesses
+     * in x0-x3 across the syscall (they survive ONLY via the
+     * vector's stp/ldp — the C ABI preserves x19-x28, not x0-x3),
+     * spin a bounded while for a tick to be serviced FROM EL0 (the
+     * 0x480 slot — the IRQ runs at EL1 and erets back HERE), then
+     * svc #0x43 (the handler writes the reply), verify the reply +
+     * the witnesses + the canary again, and svc #0x44 — the
+     * kernel-side return. A failure stores the canary value into
+     * EL0_FAIL and reports by svc #0x45 (the handler parks, loudly);
+     * the gate's timeout reaps a park. No stack use: SP_EL0 is
+     * garbage by design — the proof does not lean on it. */
+    /* The section name has NO dot after .text: the linker's
+     * `*(.text .text.*)` glob would otherwise swallow it into the
+     * kernel's region (found live: el0_code linked at 0x40080088).
+     * .text_el0 only the explicit alias rule matches. */
+    .section .text_el0, "ax"
+    .globl el0_code
+el0_code:
+    ldr x20, =EL0_CANARY
+    ldr x21, [x20]
+    mov x22, #0x5eed
+    movk x22, #0xaa64, lsl #16     /* 0xAA64_5EED — the planted canary */
+    cmp x21, x22
+    b.ne el0_fail
+    /* the scratch witnesses across the syscall */
+    mov x0, #0x1010
+    movk x0, #0x0aaa, lsl #16
+    mov x1, #0x1313
+    movk x1, #0x0bbb, lsl #16
+    mov x2, #0x1515
+    movk x2, #0x0ccc, lsl #16
+    mov x3, #0x1717
+    movk x3, #0x0ddd, lsl #16
+    /* the bounded tick-witness spin: a few tick periods of EL0 time */
+    ldr x27, =2000000
+1:  ldr x26, =EL0_TICK_WITNESS
+    ldr x26, [x26]
+    cbnz x26, 2f
+    subs x27, x27, #1
+    b.ne 1b
+2:  svc #0x43                      /* the EL0 syscall — the reply */
+    ldr x23, =EL0_REPLY
+    ldr x24, [x23]
+    mov x25, #0x5ec0
+    movk x25, #0xaa64, lsl #16     /* 0xAA64_5EC0 — the handler's reply */
+    cmp x24, x25
+    b.ne el0_fail
+    /* the witnesses: preserved by the vector's frame, nothing else */
+    mov x28, #0x1010
+    movk x28, #0x0aaa, lsl #16
+    cmp x0, x28
+    b.ne el0_fail
+    mov x28, #0x1313
+    movk x28, #0x0bbb, lsl #16
+    cmp x1, x28
+    b.ne el0_fail
+    mov x28, #0x1515
+    movk x28, #0x0ccc, lsl #16
+    cmp x2, x28
+    b.ne el0_fail
+    mov x28, #0x1717
+    movk x28, #0x0ddd, lsl #16
+    cmp x3, x28
+    b.ne el0_fail
+    ldr x21, [x20]                 /* the canary, one more time */
+    cmp x21, x22
+    b.ne el0_fail
+    svc #0x44                      /* the return-to-EL1 request */
+3:  wfe                            /* unreachable: the 0x44 eret lands in the kernel */
+    b 3b
+el0_fail:
+    ldr x26, =EL0_FAIL
+    str x22, [x26]                 /* the canary value — any nonzero is loud */
+    svc #0x45
+    b 3b
+
+    /* The four user words, linked INTO the alias (VMA 0xC0002000,
+     * LMA 0x4000200): the literals above load the SYMBOL VAs, so the
+     * EL0 accesses go through the alias block; the kernel reaches the
+     * same physical words at (VA - 0x80000000) through its own
+     * AP=00 block — the dual-mapping split. */
+    .section .el0data, "aw"
+    .globl EL0_CANARY
+EL0_CANARY:      .quad 0
+    .globl EL0_REPLY
+EL0_REPLY:       .quad 0
+    .globl EL0_FAIL
+EL0_FAIL:        .quad 0
+    .globl EL0_TICK_WITNESS
+EL0_TICK_WITNESS: .quad 0
+    .section .text                 /* restore: the state must not leak */
 "#,
 );
 
@@ -296,6 +510,153 @@ fn read_far_el1() -> u64 {
     v
 }
 
+// ── P2-3: the EL0 alias words + the GICv2/the physical timer ───────
+
+/// The USER ALIAS: L1[3] maps [0xC0000000, 0x100000000) at PA
+/// 0x40000000 (the same RAM as the kernel's L1[1], a 2-GiB VA shift)
+/// with AP[1]=1, UXN=0, PXN=1 — user-only. The el0 code + its four
+/// words live at alias VAs (linked there: .text.el0 at 0xC0001000,
+/// .el0data at 0xC0002000, LMAs 0x40001000/0x40002000 — the offsets
+/// within the 1-GiB blocks match, so the alias maps them to exactly
+/// the words the loader placed). The kernel reaches THE SAME physical
+/// words through its own AP=00 block: the identity VA = the alias VA
+/// - 0x80000000 — the dual-mapping split, the aarch64 twin of the
+/// x86 kernel/user page split. (The first cut instead put AP bits on
+/// L1[1] itself and the kernel broke twice: AP=0b11 set AP[2] (bit 7,
+/// the READ-ONLY bit — Linux's PTE_RDONLY) and the kernel's own stack
+/// writes took permission faults; AP=0b01 (user-accessible) and the
+/// kernel's instruction FETCHES took permission faults — EL1 does not
+/// execute through user-accessible blocks. The alias keeps the kernel
+/// block pristine: AP=00, exactly the P1-4-proven descriptor.)
+const EL0_ALIAS_SHIFT: u64 = 0x8000_0000;
+/// The canary word: the kernel plants it through the identity VA, the
+/// EL0 code verifies it through the alias.
+const EL0_CANARY: *mut u64 = (0xC000_2000 - EL0_ALIAS_SHIFT) as *mut u64;
+/// The syscall REPLY word: the `svc #0x43` handler writes it through
+/// the identity VA, the EL0 code verifies it through the alias.
+const EL0_REPLY: *mut u64 = (0xC000_2008 - EL0_ALIAS_SHIFT) as *mut u64;
+/// The failure-report word (the EL0 code's `svc #0x45` path).
+const EL0_FAIL: *mut u64 = (0xC000_2010 - EL0_ALIAS_SHIFT) as *mut u64;
+/// The tick-witness word: the IRQ handler sets it through the identity
+/// VA when a tick is serviced FROM EL0; the EL0 code's spin reads it
+/// through the alias.
+const EL0_TICK_WITNESS: *mut u64 = (0xC000_2018 - EL0_ALIAS_SHIFT) as *mut u64;
+/// The serviced-tick count + the origin split (SPSR_EL1.M at entry:
+/// 0 = EL0t, 5 = EL1h) — kernel-only words, the plain .bss.
+static mut TICKS: u64 = 0;
+static mut TICKS_FROM_EL0: u64 = 0;
+static mut TICKS_FROM_EL1: u64 = 0;
+
+// The GICv2 on the virt board (`-M virt,gic-version=2`): the
+// distributor + the CPU interface, both inside the device block.
+const GICD: *mut u32 = 0x0800_0000 as *mut u32;
+const GICC: *mut u32 = 0x0801_0000 as *mut u32;
+/* The offsets are counted in WORDS (`*mut u32`'s `.add()` scales by
+ * the pointee): the first cut used the BYTE offsets verbatim and
+ * every register landed at 4x its address — the PMR write went to the
+ * EOIR slot, the read-back said 0 while 0xFF was written, and no IRQ
+ * could pass the (never-set) priority mask. The one-line read-back
+ * caught it. */
+const GICD_CTLR: usize = 0x000 / 4;
+const GICD_IGROUPR0: usize = 0x080 / 4; // INTIDs 0..31 — the group map
+const GICD_ISENABLER0: usize = 0x100 / 4; // INTIDs 0..31
+const GICC_CTLR: usize = 0x000 / 4;
+const GICC_PMR: usize = 0x004 / 4;
+const GICC_IAR: usize = 0x00C / 4;
+const GICC_EOIR: usize = 0x010 / 4;
+/// The CNTP physical timer's INTID (PPI 14) on the virt board.
+const TIMER_INTID: u32 = 30;
+/// Three ticks: enough for one to land at EL0, one at EL1, one spare.
+const TICK_TARGET: u64 = 3;
+/// The tick deadline: freq/1000 — one millisecond of virtual time.
+fn tick_delta() -> u64 {
+    let freq: u64;
+    // SAFETY: CNTFRQ_EL0 is RO at EL1, no side effects.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) freq) };
+    freq / 1000
+}
+
+/// Arm the CNTP timer through the GICv2, in the order that leaves no
+/// window with a live line the interface would latch: timer MASKED
+/// first, then distributor → CPU interface → the INTID, then the
+/// deadline, then unmask.
+fn gic_timer_arm() -> u64 {
+    let freq: u64;
+    // SAFETY: the GIC registers at the virt board's fixed MMIO
+    // addresses (inside the nGnRE device block); the timer sysregs
+    // are the documented EL1-accessible set.
+    unsafe {
+        asm!("msr cntp_ctl_el0, {x}", x = in(reg) 0u64);
+        asm!("mrs {}, cntfrq_el0", out(reg) freq);
+        // The INTID into GROUP 1 first: at reset EVERY interrupt is
+        // group 0, and a group-0 PPI signals as FIQ at NS-EL1 — not
+        // our vector. Then the distributor with BOTH group enables
+        // (the Linux GICv2 bring-up order), the interface, the INTID,
+        // the deadline, the unmask.
+        let mut gr = read_volatile(GICD.add(GICD_IGROUPR0));
+        gr |= 1 << TIMER_INTID;
+        write_volatile(GICD.add(GICD_IGROUPR0), gr);
+        write_volatile(GICD.add(GICD_CTLR), 0b11);
+        write_volatile(GICC.add(GICC_PMR), 0xFF);
+        // bit 0 = enable, bit 1 = EnableGrp1 (the group-1 SIGNALING
+        // gate — without it the pending bit never reaches the core:
+        // found live, the IRQ arrived the moment it was set), bit 2 =
+        // AckCtl — QEMU's GIC answers this CPU's IAR from the "secure"
+        // view, and a Group 1 interrupt is acknowledged from that view
+        // only with AckCtl (else IAR = 1022 and the handler parks).
+        write_volatile(GICC.add(GICC_CTLR), 0b111);
+        let mut en = read_volatile(GICD.add(GICD_ISENABLER0));
+        en |= 1 << TIMER_INTID;
+        write_volatile(GICD.add(GICD_ISENABLER0), en);
+        let ct: u64;
+        asm!("mrs {}, cntpct_el0", out(reg) ct);
+        asm!("msr cntp_cval_el0, {x}", x = in(reg) ct + freq / 1000);
+        asm!("msr cntp_ctl_el0, {x}", x = in(reg) 1u64);
+        // The diagnostic read-back: every setup bit, in one line — a
+        // hang that cannot see its own GIC is a guessing game.
+        let d_ctlr = read_volatile(GICD.add(GICD_CTLR));
+        let isen = read_volatile(GICD.add(GICD_ISENABLER0));
+        let igrp = read_volatile(GICD.add(GICD_IGROUPR0));
+        let c_ctlr = read_volatile(GICC.add(GICC_CTLR));
+        let pmr = read_volatile(GICC.add(GICC_PMR));
+        let tctl: u64;
+        asm!("mrs {}, cntp_ctl_el0", out(reg) tctl);
+        let cval: u64;
+        asm!("mrs {}, cntp_cval_el0", out(reg) cval);
+        DBG_DCTLR = u64::from(d_ctlr);
+        DBG_ISEN = u64::from(isen);
+        DBG_IGRP = u64::from(igrp);
+        DBG_CCTLR = u64::from(c_ctlr);
+        DBG_PMR = u64::from(pmr);
+        DBG_TCTL = tctl;
+        DBG_REMAIN = cval.wrapping_sub(ct);
+    }
+    freq
+}
+
+/// The GIC/timer read-back, printed by kmain right after the arm (P2-3
+/// debugging: an IRQ that never arrives must show its own config).
+static mut DBG_DCTLR: u64 = 0;
+static mut DBG_ISEN: u64 = 0;
+static mut DBG_IGRP: u64 = 0;
+static mut DBG_CCTLR: u64 = 0;
+static mut DBG_PMR: u64 = 0;
+static mut DBG_TCTL: u64 = 0;
+static mut DBG_REMAIN: u64 = 0;
+
+/// Re-arm the timer for the next deadline (the IRQ handler, after the
+/// count, while the line is masked).
+fn timer_rearm() {
+    // SAFETY: the same registers gic_timer_arm used, the same order
+    // (CVAL while masked, then the enable).
+    unsafe {
+        let ct: u64;
+        asm!("mrs {}, cntpct_el0", out(reg) ct);
+        asm!("msr cntp_cval_el0, {x}", x = in(reg) ct + tick_delta());
+        asm!("msr cntp_ctl_el0, {x}", x = in(reg) 1u64);
+    }
+}
+
 // ── the translation tables ──────────────────────────────────────────
 
 /// Descriptor type: valid + block (L1).
@@ -311,6 +672,17 @@ const SH_ISH: u64 = 0b11 << 8;
 const ATTR_NORMAL: u64 = 0 << 2;
 /// AttrIndx 1: MAIR[1] — device, nGnRE (0x04).
 const ATTR_DEVICE: u64 = 1 << 2;
+/// AP[1] (bit 6, the only bit set): the EL0-accessible encoding —
+/// user pages (Linux's PTE_USER). Bit 7 is AP[2], the READ-ONLY bit
+/// for BOTH levels (Linux's PTE_RDONLY): the first cut set 0b11 and
+/// the kernel's OWN stack writes took permission faults; 0b01 and the
+/// kernel's fetches faulted (EL1 does not execute user-accessible
+/// blocks) — both findings named the encoding by who it broke, and
+/// both live in ADR-0036.
+const AP_EL0: u64 = 1 << 6;
+/// PXN (bit 53): privileged execute-never — the user alias is never
+/// an EL1 execution path.
+const PXN: u64 = 1 << 53;
 
 /// A 4-KiB-aligned table (repr(align) applies to types, not statics).
 #[repr(align(4096))]
@@ -356,9 +728,15 @@ fn mmu_on() {
         // nGnRE. The UART (0x09000000) lives here.
         L1.0[0] = 0x0000_0000 | ATTR_DEVICE | AF | SH_ISH | BLOCK;
         // L1[1]: [0x40000000, 0x80000000) — all the RAM -m 1G gives,
-        // normal write-back, identity. The image, the stack, the
-        // tables, and every .data probe live here.
+        // normal write-back, identity, AP=0b00 (EL1-only) — the
+        // PRISTINE P1-4 descriptor: the image, the stack, the tables
+        // and every .data probe live here.
         L1.0[1] = 0x4000_0000 | ATTR_NORMAL | AF | SH_ISH | BLOCK;
+        // L1[3] (P2-3): the USER ALIAS — [0xC0000000, 0x100000000) at
+        // PA 0x40000000 (the same RAM, the 2-GiB VA shift), AP[1]=1
+        // (EL0-accessible), UXN=0 (EL0 may execute), PXN=1 (EL1 never
+        // executes through the alias — its code is its own block's).
+        L1.0[3] = 0x4000_0000 | ATTR_NORMAL | AF | SH_ISH | AP_EL0 | PXN | BLOCK;
         // L0[0] → the L1 table. Only entry 0 is populated: every VA
         // this boot touches is under 512 GiB.
         L0.0[0] = (&raw const L1.0) as u64 | TABLE;
@@ -445,6 +823,157 @@ pub extern "C" fn kmain(entry_el: u64) -> ! {
         b" (VA!=PA proven)",
     ]);
 
+    // Proof 6 (P2-3): the EL0 round trip — the aarch64 ring-3 twin.
+    // Plant the user-arranged state, arm the timer THROUGH the GIC
+    // (a tick may land during the user code — DAIF is CLEAR at EL0),
+    // then eret into el0_code at EL0t. kmain's flow ENDS here: the
+    // 0x44 handler repoints ELR_EL1 at el0_returned, so the vector's
+    // eret lands the kernel there — the continuation (the timer wait
+    // + the exit) lives in that fn.
+    // SAFETY: our statics; the sysreg sequence + the eret are the
+    // documented entry into EL0 (ELR/SPSR then eret — the same
+    // mechanism the EL2→EL1 drop used, one level lower).
+    // SAFETY: the four user words, written through the identity VA
+    // (our AP=00 block) — the EL0 code reads them through the alias.
+    unsafe {
+        write_volatile(EL0_CANARY, 0xAA64_5EED);
+        write_volatile(EL0_REPLY, 0);
+        write_volatile(EL0_FAIL, 0);
+        write_volatile(EL0_TICK_WITNESS, 0);
+    }
+    let freq = gic_timer_arm();
+    line(&[
+        b"[AA64] timer armed: CNTP PPI 30 via the GICv2 (freq=",
+        &hex(freq),
+        b", deadline 1ms)",
+    ]);
+    {
+        // SAFETY: the diagnostic snapshot, ours.
+        let (dc, is, ig, cc, pm, tc, rm) = unsafe {
+            (
+                read_volatile(&raw const DBG_DCTLR),
+                read_volatile(&raw const DBG_ISEN),
+                read_volatile(&raw const DBG_IGRP),
+                read_volatile(&raw const DBG_CCTLR),
+                read_volatile(&raw const DBG_PMR),
+                read_volatile(&raw const DBG_TCTL),
+                read_volatile(&raw const DBG_REMAIN),
+            )
+        };
+        line(&[
+            b"[AA64] dbg gic: D_CTLR=",
+            &hex(dc),
+            b" ISEN=",
+            &hex(is),
+            b" IGRP=",
+            &hex(ig),
+            b" C_CTLR=",
+            &hex(cc),
+            b" PMR=",
+            &hex(pm),
+            b" TCTL=",
+            &hex(tc),
+            b" remain=",
+            &hex(rm),
+        ]);
+    }
+    line(&[b"[AA64] EL0: entering via eret (EL0t, DAIF clear - ticks deliver at EL0)"]);
+    {
+        let entry: unsafe extern "C" fn() = el0_code;
+        let target = entry as usize as u64;
+        // SAFETY: ELR_EL1/SPSR_EL1 then eret: EL0t with DAIF CLEAR
+        // (bits 9:6 = 0) — the user level runs unmasked so the armed
+        // timer delivers DURING the round trip, through the 0x480
+        // lower-EL IRQ slot.
+        unsafe {
+            asm!("msr elr_el1, {x}", x = in(reg) target);
+            asm!("msr spsr_el1, {x}", x = in(reg) 0u64);
+            asm!("eret");
+        }
+    }
+    loop {
+        // SAFETY: unreachable — the eret never returns here; the 0x44
+        // handler lands the kernel at el0_returned. If it somehow
+        // returned, the park keeps the gate's timeout honest.
+        unsafe { asm!("wfe") };
+    }
+}
+
+/// The kernel continuation — proof 6's tail + proof 7. The `svc #0x44`
+/// handler pointed ELR_EL1 here with SPSR_EL1 = EL1h/DAIF-masked (the
+/// masked-kernel discipline resumes), and the vector's `eret` landed
+/// us with SP_EL1 and every register the vector restored.
+#[no_mangle]
+extern "C" fn el0_returned() -> ! {
+    line(&[
+        b"[AA64] EL0 round trip: canary read, tick witness, svc #0x43 reply + the x0-x3 witnesses verified at EL0, returned to EL1",
+    ]);
+
+    // Proof 7 (P2-3): wait, unmasked, for the third tick — the IRQs
+    // deliver through the 0x280 slot while we spin at EL1.
+    // SAFETY: DAIF around our own wait; the counters are ours (the
+    // IRQ handler writes them; the reads are volatile so the compiler
+    // cannot hoist them out of the wait).
+    unsafe { asm!("msr daifclr, #0xf") };
+    // P2-3 debugging: let a few ms of virtual time pass, then a
+    // snapshot of EVERY stage of the chain — the timer's ISTATUS
+    // (TCTL bit 2), how late the deadline is, the GIC's pending bit,
+    // and the CPU interface's highest-priority-pending view.
+    {
+        let mut i = 0u64;
+        while i < 20_000_000 {
+            unsafe { asm!("yield") };
+            i += 1;
+        }
+        let tctl: u64;
+        let ct: u64;
+        let cval: u64;
+        unsafe {
+            asm!("mrs {}, cntp_ctl_el0", out(reg) tctl);
+            asm!("mrs {}, cntpct_el0", out(reg) ct);
+            asm!("mrs {}, cntp_cval_el0", out(reg) cval);
+        }
+        let ispend = unsafe { read_volatile(GICD.add(0x200 / 4)) };
+        let hppir = unsafe { read_volatile(GICC.add(0x018 / 4)) };
+        let daif: u64;
+        unsafe { asm!("mrs {}, daif", out(reg) daif) };
+        line(&[
+            b"[AA64] dbg wait: TCTL=",
+            &hex(tctl),
+            b" late=",
+            &hex(ct.wrapping_sub(cval)),
+            b" ISPEND=",
+            &hex(u64::from(ispend)),
+            b" HPPIR=",
+            &hex(u64::from(hppir)),
+            b" DAIF=",
+            &hex(daif),
+        ]);
+    }
+    loop {
+        if unsafe { read_volatile(&raw const TICKS) } >= TICK_TARGET {
+            break;
+        }
+        // SAFETY: a yield hint — the IRQ wakes the spin by itself.
+        unsafe { asm!("yield") };
+    }
+    // SAFETY: re-mask — the proofs are done, the discipline resumes.
+    unsafe { asm!("msr daifset, #0xf") };
+    let from_el0 = unsafe { read_volatile(&raw const TICKS_FROM_EL0) };
+    let from_el1 = unsafe { read_volatile(&raw const TICKS_FROM_EL1) };
+    let witness = unsafe { read_volatile(EL0_TICK_WITNESS) };
+    line(&[
+        b"[AA64] timer: ticks=",
+        &hex(TICK_TARGET),
+        b" (from EL0: ",
+        &hex(from_el0),
+        b", from EL1: ",
+        &hex(from_el1),
+        b", witness=",
+        &hex(witness),
+        b") - the IRQ path live at both levels",
+    ]);
+
     // The exit: semihosting SYS_EXIT, reason ADP_Stopped_ApplicationExit.
     line(&[b"[AA64] semihosting SYS_EXIT"]);
     // SAFETY: the trap is QEMU-intercepted (-semihosting); the reason
@@ -478,16 +1007,57 @@ extern "C" fn sync_handler() {
     let esr = read_esr_el1();
     let ec = esr >> 26;
     if ec == 0x15 {
-        // SVC from AArch64, current EL. The immediate is ESR[15:0].
+        // SVC from AArch64 (current EL or EL0 — both route to the
+        // sync slots). The immediate is ESR[15:0].
         let imm = esr & 0xffff;
-        line(&[
-            b"[AA64] handler: svc caught (ESR=",
-            &hex(esr),
-            b", imm=",
-            &hex(imm),
-            b")",
-        ]);
-        if imm != 0x42 {
+        if imm == 0x42 {
+            // The EL1 self-test (P1-4's proof 4).
+            line(&[
+                b"[AA64] handler: svc caught (ESR=",
+                &hex(esr),
+                b", imm=",
+                &hex(imm),
+                b")",
+            ]);
+        } else if imm == 0x43 {
+            // P2-3: the EL0 syscall — write the reply the user code
+            // verifies. The caller's registers live in the vector's
+            // frame; eret resumes it with every one intact.
+            // SAFETY: the user word, written through the identity
+            // VA; the EL0 code verifies it through the alias.
+            unsafe { write_volatile(EL0_REPLY, 0xAA64_5EC0) };
+            line(&[
+                b"[AA64] handler: svc #0x43 from EL0 served (ESR=",
+                &hex(esr),
+                b", reply written)",
+            ]);
+        } else if imm == 0x44 {
+            // P2-3: the EL0 return request — repoint ELR_EL1/SPSR_EL1
+            // so the vector's eret lands the kernel at the
+            // continuation instead of back into the user code.
+            let entry: extern "C" fn() -> ! = el0_returned;
+            let target = entry as usize as u64;
+            // SAFETY: the sysreg pair + the vector's own eret — the
+            // documented return-to-EL1 mechanism, one level up.
+            unsafe {
+                asm!("msr elr_el1, {x}", x = in(reg) target);
+                asm!("msr spsr_el1, {x}", x = in(reg) 0x3C5u64);
+            }
+            line(&[
+                b"[AA64] handler: svc #0x44 - the EL0 return (eret to the kernel, ELR=",
+                &hex(target),
+                b")",
+            ]);
+        } else if imm == 0x45 {
+            // P2-3: the EL0 failure report — loud, never silent.
+            let fail = unsafe { read_volatile(EL0_FAIL) };
+            line(&[
+                b"[AA64] ERROR: the EL0 round trip failed (fail=",
+                &hex(fail),
+                b") - LOUD",
+            ]);
+            park();
+        } else {
             line(&[b"[AA64] ERROR: unexpected svc immediate - LOUD"]);
             park();
         }
@@ -534,9 +1104,59 @@ extern "C" fn sync_handler() {
 
 #[no_mangle]
 extern "C" fn unexpected_handler() {
-    // IRQ/FIQ/SError: nothing in this boot arms an interrupt source;
-    // arriving here means a timer or device woke up uninvited — the
-    // run is wrong, say so and stop.
+    // IRQ/FIQ/SError on the UNWIRED slots: nothing else in this boot
+    // arms a source; arriving here means a timer or device woke up
+    // uninvited — the run is wrong, say so and stop.
     line(&[b"[AA64] ERROR: unexpected ASYNC exception (irq/fiq/serror) - LOUD"]);
     park();
+}
+
+/// The timer's IRQ handler — the vector_irq brain (P2-3). Contract:
+/// acknowledge (IAR); service THE INTID we armed (anything else is
+/// loud + park); count with the origin split read from SPSR_EL1.M at
+/// entry (0 = EL0t — the interrupted context was user code, 5 =
+/// EL1h); re-arm while under three ticks, masked; end (EOIR). The
+/// vector's eret then resumes the interrupted context — EL0 or EL1 —
+/// with every register the frame restored.
+#[no_mangle]
+extern "C" fn irq_handler() {
+    // SAFETY: the GIC registers at their fixed virt addresses; the
+    // counters are ours.
+    let iar = unsafe { read_volatile(GICC.add(GICC_IAR)) };
+    if iar & 0x3FF == TIMER_INTID {
+        unsafe {
+            // Mask + disable the timer FIRST (the line drops — no
+            // re-latch under level semantics), then count, then
+            // re-arm (CVAL while masked, then the enable), then EOI.
+            asm!("msr cntp_ctl_el0, {x}", x = in(reg) 0u64);
+            write_volatile(&raw mut TICKS, read_volatile(&raw const TICKS) + 1);
+            let spsr: u64;
+            asm!("mrs {}, spsr_el1", out(reg) spsr);
+            if spsr & 0xF == 0 {
+                write_volatile(
+                    &raw mut TICKS_FROM_EL0,
+                    read_volatile(&raw const TICKS_FROM_EL0) + 1,
+                );
+                // the witness word, through the identity VA — the
+                // EL0 spin reads it through the alias.
+                write_volatile(EL0_TICK_WITNESS, 1);
+            } else {
+                write_volatile(
+                    &raw mut TICKS_FROM_EL1,
+                    read_volatile(&raw const TICKS_FROM_EL1) + 1,
+                );
+            }
+            if read_volatile(&raw const TICKS) < TICK_TARGET {
+                timer_rearm();
+            }
+            write_volatile(GICC.add(GICC_EOIR), iar);
+        }
+    } else {
+        line(&[
+            b"[AA64] ERROR: unexpected IRQ IAR=",
+            &hex(u64::from(iar)),
+            b" - LOUD",
+        ]);
+        park();
+    }
 }

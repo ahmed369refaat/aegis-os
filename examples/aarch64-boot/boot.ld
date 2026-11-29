@@ -30,13 +30,38 @@ SECTIONS
     . = ALIGN(16);
     __bss_end = .;
   } :data
+  /* The stack symbol: the KERNEL's region (the bss + 32 KiB). The
+   * alias sections above move the location counter far away — the
+   * first cut computed __stack_top AFTER them and sp landed INSIDE
+   * the user alias block (0xC000A000): every kernel stack write an
+   * abort, walking down the alias. Defined here, the stack stays
+   * where the kernel's own AP=00 block covers it.
+   */
   . = ALIGN(16);
-  . += 0x8000;
-  __stack_top = .;
+  __stack_top = . + 0x8000;
+  /* P2-3: the EL0 alias sections, LAST (explicit VMAs — the counter
+   * jump happens after the stack symbol, and nothing follows to
+   * inherit the LMA delta; the first cut placed them FIRST and lld
+   * propagated the alias's negative LMA delta into the kernel's
+   * segment: p_paddr 0xffffffffc0080000, QEMU loaded nothing, the
+   * boot died in the boot ROM's udf). The input names have no dot
+   * after .text — the `*(.text .text.*)` glob cannot swallow them
+   * (the second live finding: el0_code at 0x40080088, the user's own
+   * first read a level-1 permission fault). VMA in the user alias
+   * block (L1[3]: [0xC0000000, 0x100000000) -> PA 0x40000000), LMA
+   * at the SAME offset within the kernel's RAM block — the offset
+   * match is what makes the 1-GiB alias map them exactly. */
+  .text_el0 0xC0001000 : AT(0x40001000) {
+    *(.text_el0)
+  } :el0
+  .el0data 0xC0002000 : AT(0x40002000) {
+    *(.el0data .el0data.*)
+  } :el0
   /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
 PHDRS
 {
   text PT_LOAD FLAGS(5);
   data PT_LOAD FLAGS(6);
+  el0 PT_LOAD FLAGS(7);
 }
