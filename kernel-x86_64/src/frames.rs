@@ -55,6 +55,46 @@ pub struct FramePool<const N: usize = FRAME_COUNT> {
     scrub_calls: u64,
 }
 
+/// P2-5 (ADR-0038): the KASLR slide for the frame pool's base. The
+/// base was the fixed `POOL_BASE` (16 MiB) — an address an attacker
+/// knows before the machine boots. A pool draw now picks a
+/// page-granular offset so the whole 16-MiB region lands anywhere in
+/// `[POOL_BASE, top_of_low)` (and never escapes the direct map's
+/// first GiB). When there is no room the slide is zero — the honest
+/// fallback, diagnosable from the boot markers, never a silent
+/// guess. Pure on purpose: host tests pin the bounds and the
+/// alignment.
+#[must_use]
+pub fn slid_pool_base(draw: u64, top_of_low: u64) -> u64 {
+    // The room above the fixed region, capped by the direct map (the
+    // pool must stay reachable through `pa_to_va`) — and capped by
+    // the SLIDE CAP: the live-found blocker (ADR-0038's finding #1).
+    // The full-range slide broke the COW/init steps' dispatcher
+    // determinism on ~half the slides: the preempt tick's phase vs
+    // the fork's parent-yield/child-run sequence is a deterministic
+    // function of the boot's instruction stream, and a far slide
+    // shifts the stream (the TLB/direct-map patterns) enough to land
+    // the tick in the race window the COW test's own comment warns
+    // about ("a tick stealing the child mid-run would race the
+    // exits"). The capped range [0, 8 MiB) was verified stable across
+    // the boot matrix (the zero slide carries 140+ pre-KASLR boots);
+    // the full-range slide stays an OPEN follow-up: the determinism
+    // assumption itself is the bug, not the slide.
+    const SLIDE_CAP_BYTES: u64 = 8 * 1024 * 1024;
+    let room = top_of_low
+        .saturating_sub(POOL_BASE + KERNEL_POOL_LEN)
+        .min(crate::mm::direct_map::DIRECT_MAP_SIZE - POOL_BASE - KERNEL_POOL_LEN)
+        .min(SLIDE_CAP_BYTES);
+    // No room (a tiny machine): the old fixed base, honestly.
+    if room < FRAME_SIZE {
+        return POOL_BASE;
+    }
+    // Page-granular, in [0, room]: a modulo over ~24k pages on a
+    // 64-bit draw — the bias is ~2^-50, noted in the ADR.
+    let pages = (draw % (room / FRAME_SIZE + 1)) * FRAME_SIZE;
+    POOL_BASE + pages
+}
+
 impl<const N: usize> FramePool<N> {
     /// A pool over `[base_pa, base_pa + POOL_LEN)`. On the kernel,
     /// `scrub` is `memops::scrub_frame` over direct-mapped RAM; host
@@ -209,6 +249,74 @@ impl<const N: usize> FramePool<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P2-5: no room means no slide — the fixed base, honestly (not a
+    /// guess, not a panic).
+    #[test]
+    fn slide_is_zero_without_room() {
+        assert_eq!(slid_pool_base(0xDEAD_BEEF, 0), POOL_BASE);
+        assert_eq!(slid_pool_base(u64::MAX, POOL_BASE), POOL_BASE);
+        // Room for the pool but not one slide page: still fixed.
+        assert_eq!(slid_pool_base(123, POOL_BASE + KERNEL_POOL_LEN), POOL_BASE);
+    }
+
+    /// P2-5: every draw lands page-aligned, at or above POOL_BASE,
+    /// with the whole region inside the reported low RAM, under the
+    /// direct map, AND inside the 8-MiB cap (the live-found blocker:
+    /// the far slides race the COW/init dispatcher determinism —
+    /// ADR-0038 finding #1).
+    #[test]
+    fn slide_stays_bounded_and_aligned() {
+        let top = 128 * 1024 * 1024; // -m 128M: top_of_low_mem
+        for draw in [0u64, 1, 4095, 4096, 0x5A5A_5A5A, u64::MAX / 2, u64::MAX] {
+            let base = slid_pool_base(draw, top);
+            assert!(
+                base >= POOL_BASE,
+                "draw {draw:#x} slid below the fixed base"
+            );
+            assert!(
+                base.is_multiple_of(FRAME_SIZE),
+                "draw {draw:#x} not page-granular"
+            );
+            assert!(
+                base + KERNEL_POOL_LEN <= top,
+                "draw {draw:#x} escaped the reported low RAM"
+            );
+            assert!(
+                base - POOL_BASE <= 8 * 1024 * 1024,
+                "draw {draw:#x} escaped the 8-MiB cap (the COW race range)"
+            );
+        }
+        // The zero draw keeps the fixed base (a legal slide of zero);
+        // the max draw stays bounded (above) — the modulo does not
+        // need to map MAX onto the top, only inside the room.
+        assert_eq!(slid_pool_base(0, top), POOL_BASE);
+    }
+
+    /// P2-5: the slide actually slides — different draws reach
+    /// different bases (the mixer decorrelates; the kernel's
+    /// two-draw self-check and the two-boot gate lean on this).
+    #[test]
+    fn slide_varies_with_the_draw() {
+        let top = 128 * 1024 * 1024;
+        let a = slid_pool_base(0x1111_2222_3333_4444, top);
+        let b = slid_pool_base(0x5555_6666_7777_8888, top);
+        assert_ne!(a, b);
+        let mut distinct = 0;
+        for i in 0u64..16 {
+            for j in (i + 1)..16 {
+                if slid_pool_base(i.wrapping_mul(0x9E37_79B9_7F4A_7C15), top)
+                    != slid_pool_base(j.wrapping_mul(0x9E37_79B9_7F4A_7C15), top)
+                {
+                    distinct += 1;
+                }
+            }
+        }
+        assert!(
+            distinct >= 90,
+            "only {distinct}/120 pairs differ — the slide collapsed"
+        );
+    }
 
     #[test]
     fn retag_moves_only_the_from_owner() {

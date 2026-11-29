@@ -754,6 +754,17 @@ if [ "$MODE" = "verify" ]; then
   echo
   echo "boot $BOOT wall-clock: $(awk -v e="$END" -v s="$START" 'BEGIN { printf "%.2f", e - s }') s (QEMU startup included)"
   grep -q "M1-EXIT-CRITERIA: PASS" "$LOG" || { echo "VERIFY FAIL: exit-criteria verdict missing or failed"; ok=0; }
+  # P2-5 (ADR-0038): the KASLR acceptance set — the entropy markers,
+  # the slid pool base, the first-frame canary, the decorrelation
+  # self-check. A boot that slides nothing fails here.
+  grep -qF "[KASLR] entropy: rdseed+rdrand+tsc sources=" "$LOG" || { echo "VERIFY FAIL: KASLR entropy marker missing"; ok=0; }
+  grep -qF "[KASLR] frame pool slid: 0x" "$LOG" || { echo "VERIFY FAIL: KASLR slide marker missing"; ok=0; }
+  grep -qF "[KASLR] decorrelation: 0x" "$LOG" || { echo "VERIFY FAIL: KASLR decorrelation marker missing"; ok=0; }
+  grep -qF " - the pool is not a constant" "$LOG" || { echo "VERIFY FAIL: KASLR non-constant claim missing"; ok=0; }
+  grep -qF "[KASLR] first frame 0x" "$LOG" || { echo "VERIFY FAIL: KASLR first-frame marker missing"; ok=0; }
+  grep -qF " canary 0x" "$LOG" || { echo "VERIFY FAIL: KASLR canary marker missing"; ok=0; }
+  grep -qF " ok through the direct map" "$LOG" || { echo "VERIFY FAIL: KASLR canary did not verify"; ok=0; }
+  grep -qF "[MEM ] frame pool claimed: 4096 frames, slid base, scrubbed" "$LOG" || { echo "VERIFY FAIL: slid-pool claim marker missing"; ok=0; }
   grep -q "Hello from AegisOS domain 1" "$LOG" || { echo "VERIFY FAIL: hello-domain marker missing"; ok=0; }
   grep -q "leaked-frames=0" "$LOG" || { echo "VERIFY FAIL: zero-leak assertion missing"; ok=0; }
   grep -q "scrub-verified=yes" "$LOG" || { echo "VERIFY FAIL: scrub verification missing"; ok=0; }

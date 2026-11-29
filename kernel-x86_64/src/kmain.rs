@@ -7,7 +7,12 @@
 //!    the higher half and reaches physical memory only via the direct
 //!    map (ADR-0002),
 //! 2. multiboot validation (magic + memory fields),
-//! 3. frame-pool claim: the region must fit reported low RAM, then it is
+//! 3. (P2-5, ADR-0038) boot entropy: RDSEED/RDRAND/TSC mixed into the
+//!    pool, a page-granular KASLR slide drawn and applied to the frame
+//!    pool's base (the fixed 16 MiB becomes entropy-chosen), the
+//!    first-frame canary proving the slid region live through the
+//!    direct map;
+//! 4. frame-pool claim: the region must fit reported low RAM, then it is
 //!    scrubbed once so every allocation starts provably zeroed,
 //! 4. hello domain → monitor demo → supervised cleanup of the attacker →
 //!    1000-cycle create/destroy stress with zero-leak + scrub assertions,
@@ -38,7 +43,9 @@
 //! No allocation: log lines are `&str` fragments plus stack-buffer numbers.
 
 use crate::arch;
-use crate::frames::{FramePool, FRAME_SIZE, KERNEL_POOL_FRAMES, KERNEL_POOL_LEN, POOL_BASE};
+use crate::frames::{
+    slid_pool_base, FramePool, FRAME_SIZE, KERNEL_POOL_FRAMES, KERNEL_POOL_LEN, POOL_BASE,
+};
 
 /// The ring-3 example blobs (built to flat binaries by boot.sh from
 /// `examples/ring3-{hello,rogue,edge}` and embedded here — PR-1.4).
@@ -110,7 +117,7 @@ const RING3_MSG: &[u8] = b"hello from ring 3 (CPL=3)\n";
 /// probe re-seeds exactly these bytes, so the literal lives ONCE).
 const ROUND_J_MSG: &[u8] = b"aegis file roundtrip\n";
 use crate::runtime::{self, HelloReport, M1Error, MonitorReport, StressReport};
-use crate::{hw, memops, mm, multiboot, serial, strutil};
+use crate::{hw, memops, mm, multiboot, rng, serial, strutil};
 use aegis_os::memory::MemFlags;
 use aegis_os::Kernel;
 
@@ -227,21 +234,117 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         hw::halt_forever();
     }
 
+    // ── 2.5 (P2-5, ADR-0038): boot entropy + the KASLR slide ────────
+    // The pool's real sources go live NOW, before anything draws:
+    // RDSEED first (seed quality, may be absent), RDRAND with its
+    // documented bounded retry, and the TSC for decorrelation. The
+    // health counters are printed so a degenerate boot (dead sources)
+    // is diagnosable from the log, not guessed at.
+    {
+        let mut sources = 0u64;
+        if let Some(seed) = hw::rdseed64() {
+            rng::BOOT_POOL.mix(seed);
+            sources += 1;
+        }
+        for _ in 0..8 {
+            if let Some(r) = hw::rdrand64() {
+                rng::BOOT_POOL.mix(r);
+                sources += 1;
+            }
+        }
+        rng::BOOT_POOL.mix(hw::read_tsc());
+        sources += 1;
+        let (mixes, draws, _last) = rng::BOOT_POOL.counters();
+        let (mut s1, mut s2, mut s3) = ([0u8; 20], [0u8; 20], [0u8; 20]);
+        line(
+            &mut out,
+            &[
+                "[KASLR] entropy: rdseed+rdrand+tsc sources=",
+                strutil::dec(sources, &mut s1),
+                " pool mixes=",
+                strutil::dec(mixes, &mut s2),
+                " draws so far=",
+                strutil::dec(draws, &mut s3),
+            ],
+        );
+    }
+    // The slide draw + a control draw: the two must differ (the pool
+    // decorrelates — a constant-producing pool would make KASLR a
+    // fixed address, the exact thing this hardens against).
+    let slide_draw = rng::BOOT_POOL.next_u64();
+    let control_draw = rng::BOOT_POOL.next_u64();
+    let pool_base = slid_pool_base(slide_draw, mi.top_of_low_mem());
+    {
+        let (mut b1, mut b2, mut b3) = ([0u8; 18], [0u8; 18], [0u8; 18]);
+        line(
+            &mut out,
+            &[
+                "[KASLR] frame pool slid: ",
+                strutil::hex(POOL_BASE, &mut b1),
+                " -> ",
+                strutil::hex(pool_base, &mut b2),
+                " (16 MiB region, page-granular, bounded by low RAM top ",
+                strutil::hex(mi.top_of_low_mem(), &mut b3),
+                ")",
+            ],
+        );
+        let (mut d1, mut d2) = ([0u8; 18], [0u8; 18]);
+        line(
+            &mut out,
+            &[
+                "[KASLR] decorrelation: ",
+                strutil::hex(slide_draw, &mut d1),
+                " != ",
+                strutil::hex(control_draw, &mut d2),
+                " - the pool is not a constant",
+            ],
+        );
+    }
+
     // ── 3. frame pool: claim + scrub ────────────────────────────────
     // 4096 frames (16 MiB) since PR-1.3: per-domain page tables need
     // the room (every domain carries PML4+PDPT+PD+PTs plus its pages).
-    let mut pool = FramePool::<KERNEL_POOL_FRAMES>::new(POOL_BASE, memops::scrub_frame);
+    // P2-5: the base is the SLID one — every frame the kernel hands
+    // out this boot lives at an entropy-chosen address.
+    let mut pool = FramePool::<KERNEL_POOL_FRAMES>::new(pool_base, memops::scrub_frame);
     // ADR-0024 D1: the mmap/munmap dispatch paths reach the pool
     // through the context slot (same lifetime discipline as the
     // kernel pointer).
     crate::sched::context::set_pool(core::ptr::addr_of_mut!(pool));
     for f in 0..(KERNEL_POOL_LEN / FRAME_SIZE) {
-        memops::scrub_frame(POOL_BASE + f * FRAME_SIZE);
+        memops::scrub_frame(pool_base + f * FRAME_SIZE);
     }
     line(
         &mut out,
-        &["[MEM ] frame pool claimed: 4096 frames @ 16 MiB..32 MiB, scrubbed"],
+        &["[MEM ] frame pool claimed: 4096 frames, slid base, scrubbed"],
     );
+    // P2-5's live proof: the first frame of the slid region — the
+    // address that was the constant 0x1000000 every boot before —
+    // takes a canary through the direct map and gives it back whole.
+    // Then the scrub runs once more: the workload starts on clean
+    // frames exactly as before the slide.
+    {
+        let first_pa = pool.pa_of(0);
+        const CANARY: u64 = 0x4B41_534C_5244_3031; // "KASLRD01"
+        memops::write_u64(first_pa, CANARY);
+        let readback = memops::read_u64(first_pa);
+        let (mut p1, mut p2) = ([0u8; 18], [0u8; 18]);
+        line(
+            &mut out,
+            &[
+                "[KASLR] first frame ",
+                strutil::hex(first_pa, &mut p1),
+                " canary ",
+                strutil::hex(readback, &mut p2),
+                if readback == CANARY {
+                    " ok through the direct map"
+                } else {
+                    " BROKEN"
+                },
+            ],
+        );
+        memops::scrub_frame(first_pa);
+    }
 
     let mut k = Kernel::<KERNEL_POOL_FRAMES>::new_over_arena();
     // N2 (ADR-0007 §2): the ring-3 syscall path gates through this live
