@@ -320,6 +320,19 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     // through the context slot (same lifetime discipline as the
     // kernel pointer).
     crate::sched::context::set_pool(core::ptr::addr_of_mut!(pool));
+    // E0-1b (ADR-0046's root cause, CLOSED): the frame-share table's
+    // geometry must follow the slid base — a stale fixed POOL_BASE
+    // made every share acquire above the old window NotHeld, fork
+    // fail with ENOMEM, and the COW/forge steps hang waiting for a
+    // child that was never created. Retargeted HERE, before the first
+    // ring-3 run can share anything; a misaligned base fails loudly.
+    if !crate::sched::context::set_share_pool_base(pool_base) {
+        line(
+            &mut out,
+            &["[KASLR] KERNEL BUG: the slid pool base is not frame-aligned; halting"],
+        );
+        hw::halt_forever();
+    }
     for f in 0..(KERNEL_POOL_LEN / FRAME_SIZE) {
         memops::scrub_frame(pool_base + f * FRAME_SIZE);
     }

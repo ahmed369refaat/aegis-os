@@ -915,6 +915,16 @@ mod entry {
             crate::frames::FRAME_SIZE,
         );
 
+    /// E0-1b / ADR-0046: retarget the share table's geometry at the
+    /// SLID pool base, once, at bring-up (before the first ring-3
+    /// run can share anything). A misaligned base is refused loudly —
+    /// the table keeps its old geometry and the boot's fork paths
+    /// fail closed (typed errors), never silently.
+    pub fn set_share_pool_base(pool_base: u64) -> bool {
+        // SAFETY: single CPU, bring-up phase, before any ring-3 launch.
+        unsafe { (*core::ptr::addr_of_mut!(SHARES)).set_pool_base(pool_base).is_ok() }
+    }
+
     /// The live share table (fork, munmap, teardown, the CoW fault).
     pub fn shares_mut(
     ) -> &'static mut aegis_os::frame_share::FrameShares<{ crate::frames::KERNEL_POOL_FRAMES }>
@@ -1452,7 +1462,7 @@ mod entry {
 #[cfg(not(test))]
 pub use entry::{
     park_chain_depth, park_chain_save, park_chain_take, pool_mut, restore_resume_chain,
-    save_resume_chain, set_pool, shares_mut, ResumeChain,
+    save_resume_chain, set_pool, set_share_pool_base, shares_mut, ResumeChain,
 };
 
 #[cfg(not(test))]

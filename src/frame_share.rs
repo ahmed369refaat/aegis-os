@@ -94,6 +94,20 @@ impl<const N: usize> FrameShares<N> {
         Ok(idx)
     }
 
+    /// E0-1b / ADR-0046's root cause: the table's geometry must track
+    /// the SLID pool (KASLR moves the pool; a stale fixed base refuses
+    /// every frame above the old window — fork's ENOMEM). Called once
+    /// at bring-up, before any ring-3 run can share a frame. A base
+    /// that disagrees with the frame size's alignment is refused
+    /// (typed, fail-closed — the table stays on its old geometry).
+    pub fn set_pool_base(&mut self, pool_base: u64) -> Result<(), ShareError> {
+        if !pool_base.is_multiple_of(self.frame_size) || self.frame_size == 0 {
+            return Err(ShareError::NotHeld(pool_base));
+        }
+        self.pool_base = pool_base;
+        Ok(())
+    }
+
     /// Add one NEW HOLDER of `pa`. Insertion semantics (unchanged from
     /// the linear-table era, found by the fork/reclaim model test
     /// before it ever ran on the kernel): a private frame becoming

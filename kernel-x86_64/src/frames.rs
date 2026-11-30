@@ -55,6 +55,11 @@ pub struct FramePool<const N: usize = FRAME_COUNT> {
     scrub_calls: u64,
 }
 
+/// E0-1b: the slide cap, module-level so the host tests can pin the
+/// same bound the boot enforces (the full direct-map room now the
+/// share-table geometry fix closed the COW hang).
+pub const SLIDE_CAP_BYTES: u64 = 512 * 1024 * 1024;
+
 /// P2-5 (ADR-0038): the KASLR slide for the frame pool's base. The
 /// base was the fixed `POOL_BASE` (16 MiB) — an address an attacker
 /// knows before the machine boots. A pool draw now picks a
@@ -95,7 +100,6 @@ pub fn slid_pool_base(draw: u64, top_of_low: u64) -> u64 {
     // 8 MiB (the verified-stable boundary); the reproducer is
     // scripts/race-matrix.sh + the forced-slide patch, and the finding
     // is recorded in ADR-0046 as an OPEN, now-deterministic follow-up.
-    const SLIDE_CAP_BYTES: u64 = 8 * 1024 * 1024;
     let room = top_of_low
         .saturating_sub(POOL_BASE + KERNEL_POOL_LEN)
         .min(crate::mm::direct_map::DIRECT_MAP_SIZE - POOL_BASE - KERNEL_POOL_LEN)
@@ -297,9 +301,12 @@ mod tests {
                 base + KERNEL_POOL_LEN <= top,
                 "draw {draw:#x} escaped the reported low RAM"
             );
+            // E0-1b: the 8-MiB cap is LIFTED (the share-table geometry
+            // fix closed the COW hang); the bound is now the direct
+            // map's room (see SLIDE_CAP_BYTES).
             assert!(
-                base - POOL_BASE <= 8 * 1024 * 1024,
-                "draw {draw:#x} escaped the 8-MiB cap (the COW race range)"
+                base - POOL_BASE <= SLIDE_CAP_BYTES,
+                "draw {draw:#x} escaped the slide cap"
             );
         }
         // The zero draw keeps the fixed base (a legal slide of zero);
