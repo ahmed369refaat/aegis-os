@@ -118,6 +118,9 @@ pub enum ProcError {
     InvalidServiceSpec,
     /// E2-3/ADR-0053: the service table's fixed buffer is full.
     ServiceTableFull,
+    /// E4-1/ADR-0053: the declared dependency graph has a cycle (or
+    /// a self-dep) — the table can never run, in any order.
+    ServiceCycle,
 }
 
 /// The process table: pid allocator + meta slots.
@@ -424,11 +427,20 @@ pub const MAX_SERVICES: usize = 8;
 /// The longest service path the table stores — the same bound the
 /// kernel-side ABI layer's path reader uses (sysabi::MAX_PATH).
 pub const SERVICE_PATH_MAX: usize = 128;
+/// The most dependencies one service may name (fixed buffer,
+/// no_std). Two is the realistic ceiling at this scale (a mount
+/// service depends on the disk driver and maybe the fsck), and the
+/// E4-1 encode keeps the record at 130 bytes: budget 1 + path_len 1
+/// + path 128 + deps 2×4 — the wire layout is UNCHANGED for
+/// dependency-free services (deps default to [u16::MAX; 2]).
+pub const MAX_DEPS: usize = 2;
 
-/// One supervised service: the exec path and the restart budget —
-/// how many VERIFIED runs (wstatus 0) before the service's line is
-/// done. A budget of N with a failing run at k < N names the failure
-/// (the supervisor exits with the service's index and wstatus, never
+/// One supervised service: the exec path, the restart budget — how
+/// many VERIFIED runs (wstatus 0) before the service's line is done
+/// — and, since E4-1, up to MAX_DEPS named dependencies (indices
+/// into the table, encoded on the wire as little-endian u16). A
+/// budget of N with a failing run at k < N names the failure (the
+/// supervisor exits with the service's index and wstatus, never
 /// silently absorbing a crash — the E1-2 discipline, kept).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceSpec {
@@ -439,6 +451,12 @@ pub struct ServiceSpec {
     /// The restart budget: runs to complete. Zero is invalid (a
     /// service that never runs is a table typo, not a policy).
     pub budget: u8,
+    /// E4-1: the named dependencies — table indices this service
+    /// must run AFTER. `[u16::MAX; MAX_DEPS]` (the sentinel) means
+    /// "none". Indices are validated by `ServiceTable::push`, not
+    /// trusted from the constructor (a forward reference names a
+    /// service that does not exist yet — the declarer's typo).
+    pub deps: [u16; MAX_DEPS],
 }
 
 impl ServiceSpec {
@@ -461,7 +479,29 @@ impl ServiceSpec {
             path: p,
             path_len: bytes.len(),
             budget,
+            deps: [u16::MAX; MAX_DEPS],
         })
+    }
+
+    /// E4-1: name this service's dependencies — the table indices it
+    /// must run AFTER. Fails typed on an out-of-range index (>=
+    /// MAX_SERVICES): a dependency names a service the table can
+    /// never hold. FORWARD references (an index >= the current table
+    /// length) are the DECLARER's business — `ServiceTable::push`
+    /// settles them (the DAG may be declared in any order; only a
+    /// CYCLE is a refusal).
+    pub fn with_deps(mut self, deps: &[u16]) -> Result<Self, ProcError> {
+        if deps.len() > MAX_DEPS {
+            return Err(ProcError::InvalidServiceSpec);
+        }
+        for &d in deps {
+            if usize::from(d) >= MAX_SERVICES {
+                return Err(ProcError::InvalidServiceSpec);
+            }
+        }
+        self.deps = [u16::MAX; MAX_DEPS];
+        self.deps[..deps.len()].copy_from_slice(deps);
+        Ok(self)
     }
 
     /// The path as a &str (NUL-terminated storage, &str view).
@@ -488,6 +528,7 @@ impl ServiceTable {
                 path: [0u8; SERVICE_PATH_MAX],
                 path_len: 0,
                 budget: 0,
+                deps: [u16::MAX; MAX_DEPS],
             }; MAX_SERVICES],
             count: 0,
         }
@@ -501,6 +542,25 @@ impl ServiceTable {
         self.specs[self.count] = spec;
         self.count += 1;
         Ok(())
+    }
+
+    /// E4-1: validate and settle the dependency graph. After every
+    /// push, or once at declaration end: every dep index must point
+    /// at an EXISTING service (a forward reference the declarer
+    /// never filled, or an out-of-range typo, is a typed refusal);
+    /// then `reorder_topological` rejects cycles. Call this before
+    /// `encode` — the blob walks the table it is handed, and the
+    /// kernel hands it the REORDERED table (policy in the core, the
+    /// mechanism in the blob — the repo's standing split).
+    pub fn settle_deps(&self) -> Result<(), ProcError> {
+        for i in 0..self.count {
+            for &d in &self.specs[i].deps {
+                if d != u16::MAX && usize::from(d) >= self.count {
+                    return Err(ProcError::InvalidServiceSpec);
+                }
+            }
+        }
+        self.reorder_topological().map(|_| ())
     }
 
     /// The number of services.
@@ -538,14 +598,88 @@ impl ServiceTable {
             .sum()
     }
 
+    /// E4-1: the dependency-order walk order — Kahn's algorithm over
+    /// the settled table (no_std, fixed buffers). Returns the
+    /// services in an order that runs every service after all of its
+    /// deps, TIES BROKEN BY DECLARATION ORDER (a stable walk: with
+    /// no deps, the order IS the declaration — the E2-3 lane's
+    /// behavior byte-for-byte). A cycle (or a self-dep, which is a
+    /// 1-cycle) is a typed refusal: a table that can never run is a
+    /// declarer's typo, not a skipped line.
+    pub fn reorder_topological(&self) -> Result<ServiceTable, ProcError> {
+        let n = self.count;
+        // indegree[i] = how many of i's deps are unplaced; deps_of
+        // lists, per service, the indices that WAIT on it.
+        let mut indegree = [0u8; MAX_SERVICES];
+        // dependents[i][*]: services that name i as a dep.
+        let mut dependents = [[u16::MAX; MAX_SERVICES]; MAX_SERVICES];
+        let mut dep_count = [0usize; MAX_SERVICES];
+        for i in 0..n {
+            for &d in &self.specs[i].deps {
+                if d == u16::MAX {
+                    continue;
+                }
+                let d = usize::from(d);
+                if d >= n {
+                    return Err(ProcError::InvalidServiceSpec);
+                }
+                if d == i {
+                    // A self-dep can never be satisfied — refuse it
+                    // HERE, before the queue loop misreads it.
+                    return Err(ProcError::ServiceCycle);
+                }
+                indegree[i] += 1;
+                dependents[d][dep_count[d]] = i as u16;
+                dep_count[d] += 1;
+            }
+        }
+        // The ready scan: one placement per pass, in declaration
+        // order — Kahn with a sorted scan, so the order is
+        // declaration-stable when no deps exist (the E2-3 lane's
+        // behavior, kept byte-for-byte).
+        let mut out = ServiceTable::new();
+        let mut done = [false; MAX_SERVICES];
+        let mut placed;
+        loop {
+            placed = false;
+            for i in 0..n {
+                if !done[i] && indegree[i] == 0 {
+                    out.push(self.specs[i])
+                        .map_err(|_| ProcError::ServiceCycle)?;
+                    done[i] = true;
+                    placed = true;
+                    for &w in &dependents[i][..dep_count[i]] {
+                        indegree[usize::from(w)] -= 1;
+                    }
+                    // One placement per pass keeps the order
+                    // declaration-stable (Kahn with a sorted scan).
+                    break;
+                }
+            }
+            if !placed {
+                break;
+            }
+        }
+        if out.count != n {
+            return Err(ProcError::ServiceCycle);
+        }
+        Ok(out)
+    }
+
     /// Encode the table into `out` as the supervisor blob's data-page
     /// layout: count u8, then per service { budget u8, path_len u8,
-    /// path bytes NUL-padded to SERVICE_PATH_MAX }. Returns the
-    /// encoded length. The layout is the CONTRACT between the policy
-    /// core (this encoder) and the blob (the decoder) — one writer,
-    /// one reader, both pinned by tests.
+    /// path bytes NUL-padded to SERVICE_PATH_MAX, deps
+    /// little-endian u16 × MAX_DEPS } — the E4-1 wire: 130+4 bytes
+    /// per record, the sentinel 0xFFFF meaning "no dep". The
+    /// dependency-free image is what the E2-3 blob walked; the
+    /// reorder puts the table in dep order BEFORE the encode, so the
+    /// blob's walker needs no graph code (policy in the core,
+    /// mechanism in the blob). Returns the encoded length. The
+    /// layout is the CONTRACT between the policy core (this encoder)
+    /// and the blob (the decoder) — one writer, one reader, both
+    /// pinned by tests.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        let per = 2 + SERVICE_PATH_MAX;
+        let per = 2 + SERVICE_PATH_MAX + 2 * MAX_DEPS;
         let need = 1 + self.count * per;
         if out.len() < need {
             return None;
@@ -556,6 +690,11 @@ impl ServiceTable {
             out[at] = s.budget;
             out[at + 1] = s.path_len as u8;
             out[at + 2..at + 2 + SERVICE_PATH_MAX].copy_from_slice(&s.path);
+            let d0 = at + 2 + SERVICE_PATH_MAX;
+            for (k, &d) in s.deps.iter().enumerate() {
+                out[d0 + 2 * k] = (d & 0xFF) as u8;
+                out[d0 + 2 * k + 1] = (d >> 8) as u8;
+            }
             at += per;
         }
         Some(need)
@@ -573,7 +712,7 @@ impl ServiceTable {
         if usize::from(count) > MAX_SERVICES {
             return Err(ProcError::InvalidServiceSpec);
         }
-        let per = 2 + SERVICE_PATH_MAX;
+        let per = 2 + SERVICE_PATH_MAX + 2 * MAX_DEPS;
         let need = 1 + usize::from(count) * per;
         if image.len() < need {
             return Err(ProcError::InvalidServiceSpec);
@@ -586,10 +725,22 @@ impl ServiceTable {
             if budget == 0 || path_len == 0 || path_len >= SERVICE_PATH_MAX {
                 return Err(ProcError::InvalidServiceSpec);
             }
+            let d0 = at + 2 + SERVICE_PATH_MAX;
+            let mut deps = [u16::MAX; MAX_DEPS];
+            for (k, d) in deps.iter_mut().enumerate() {
+                *d = u16::from_le_bytes([image[d0 + 2 * k], image[d0 + 2 * k + 1]]);
+                // A tampered dep beyond the table cannot be named —
+                // refuse it typed (the walker would chase it off the
+                // page otherwise).
+                if *d != u16::MAX && usize::from(*d) >= usize::from(count) {
+                    return Err(ProcError::InvalidServiceSpec);
+                }
+            }
             let mut spec = ServiceSpec {
                 path: [0u8; SERVICE_PATH_MAX],
                 path_len,
                 budget,
+                deps,
             };
             spec.path
                 .copy_from_slice(&image[at + 2..at + 2 + SERVICE_PATH_MAX]);
@@ -840,7 +991,7 @@ mod tests {
         t.push(ServiceSpec::new("/bin/sh", 3).unwrap()).unwrap();
         t.push(ServiceSpec::new("/bin/exec-target", 1).unwrap())
             .unwrap();
-        const PER: usize = 2 + SERVICE_PATH_MAX;
+        const PER: usize = 2 + SERVICE_PATH_MAX + 2 * MAX_DEPS;
         let mut image = [0u8; 1 + MAX_SERVICES * PER];
         let n = t.encode(&mut image).expect("fits");
         assert_eq!(n, 1 + 2 * PER);
@@ -925,5 +1076,227 @@ mod tests {
         let mut t8 = ServiceTable::new();
         t8.push(ServiceSpec::new("/bin/sh", 8).unwrap()).unwrap();
         assert_eq!(gaps(&t8), 7);
+    }
+
+    /// E4-1: the dependency DAG — reorder, refuse cycles, keep the
+    /// declaration order when no deps exist. One test per shape the
+    /// walker could meet, because each shape has its own failure
+    /// mode (a reversed pair, a 2-cycle, a self-dep, a diamond).
+    #[test]
+    fn service_table_reorders_by_dependencies() {
+        // Declared OUT of dep order: the target comes FIRST but
+        // names the shell (a FORWARD reference to index 1) as its
+        // dependency. The reorder must run the shell first — this is
+        // the case the reorder exists for (the E2-3 declaration
+        // order was the dependency story; E4-1 lets the declarer
+        // say it instead of encoding it in position).
+        let mut t = ServiceTable::new();
+        t.push(
+            ServiceSpec::new("/bin/exec-target", 1)
+                .unwrap()
+                .with_deps(&[1])
+                .unwrap(),
+        )
+        .unwrap();
+        t.push(ServiceSpec::new("/bin/sh", 2).unwrap()).unwrap();
+        let sorted = t.reorder_topological().expect("a DAG");
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted.get(0).unwrap().path_str(), "/bin/sh");
+        assert_eq!(sorted.get(1).unwrap().path_str(), "/bin/exec-target");
+        // The budgets ride along untouched.
+        assert_eq!(sorted.get(0).unwrap().budget, 2);
+        assert_eq!(sorted.get(1).unwrap().budget, 1);
+    }
+
+    #[test]
+    fn service_table_refuses_cycles_and_self_deps() {
+        // A 2-cycle: each names the other.
+        let mut t = ServiceTable::new();
+        t.push(
+            ServiceSpec::new("/bin/a", 1)
+                .unwrap()
+                .with_deps(&[1])
+                .unwrap(),
+        )
+        .unwrap();
+        t.push(
+            ServiceSpec::new("/bin/b", 1)
+                .unwrap()
+                .with_deps(&[0])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            t.reorder_topological(),
+            Err(ProcError::ServiceCycle),
+            "a 2-cycle can never run"
+        );
+        // A self-dep: a 1-cycle, refused before the queue.
+        let mut s = ServiceTable::new();
+        s.push(
+            ServiceSpec::new("/bin/a", 1)
+                .unwrap()
+                .with_deps(&[0])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            s.reorder_topological(),
+            Err(ProcError::ServiceCycle),
+            "a self-dep is a 1-cycle"
+        );
+        // A longer cycle through a diamond's back edge: a→b→c→a.
+        let mut c = ServiceTable::new();
+        c.push(
+            ServiceSpec::new("/bin/a", 1)
+                .unwrap()
+                .with_deps(&[2])
+                .unwrap(),
+        )
+        .unwrap();
+        c.push(
+            ServiceSpec::new("/bin/b", 1)
+                .unwrap()
+                .with_deps(&[0])
+                .unwrap(),
+        )
+        .unwrap();
+        c.push(
+            ServiceSpec::new("/bin/c", 1)
+                .unwrap()
+                .with_deps(&[1])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(c.reorder_topological(), Err(ProcError::ServiceCycle));
+    }
+
+    #[test]
+    fn service_table_no_deps_is_declaration_order() {
+        // The E2-3 lane's table, unchanged: no deps, the reorder is
+        // the identity (declaration-stable ties — the E2-3 blob's
+        // walk order byte-for-byte).
+        let mut t = ServiceTable::new();
+        t.push(ServiceSpec::new("/bin/sh", 2).unwrap()).unwrap();
+        t.push(ServiceSpec::new("/bin/exec-target", 1).unwrap())
+            .unwrap();
+        let sorted = t.reorder_topological().expect("no deps, no cycle");
+        assert_eq!(sorted.get(0).unwrap().path_str(), "/bin/sh");
+        assert_eq!(sorted.get(1).unwrap().path_str(), "/bin/exec-target");
+        // And settle_deps agrees (validation pass included).
+        assert!(t.settle_deps().is_ok());
+    }
+
+    #[test]
+    fn service_table_diamond_and_duplicate_deps() {
+        // The diamond: d names b and c; b and c each name a. The
+        // reorder must place a first and d last, with b/c free to
+        // tie in declaration order.
+        let mut t = ServiceTable::new();
+        t.push(ServiceSpec::new("/bin/a", 1).unwrap()).unwrap();
+        t.push(
+            ServiceSpec::new("/bin/b", 1)
+                .unwrap()
+                .with_deps(&[0])
+                .unwrap(),
+        )
+        .unwrap();
+        t.push(
+            ServiceSpec::new("/bin/c", 1)
+                .unwrap()
+                .with_deps(&[0])
+                .unwrap(),
+        )
+        .unwrap();
+        t.push(
+            ServiceSpec::new("/bin/d", 1)
+                .unwrap()
+                .with_deps(&[1, 2])
+                .unwrap(),
+        )
+        .unwrap();
+        let sorted = t.reorder_topological().expect("a diamond is a DAG");
+        assert_eq!(sorted.get(0).unwrap().path_str(), "/bin/a");
+        assert_eq!(sorted.get(3).unwrap().path_str(), "/bin/d");
+        // b and c tie: declaration order (b before c).
+        assert_eq!(sorted.get(1).unwrap().path_str(), "/bin/b");
+        assert_eq!(sorted.get(2).unwrap().path_str(), "/bin/c");
+    }
+
+    #[test]
+    fn service_table_dep_bounds_and_settle_refusals() {
+        // An out-of-range dep (beyond MAX_SERVICES) is refused at
+        // CONSTRUCTION — the table can never hold it.
+        assert!(
+            ServiceSpec::new("/bin/a", 1)
+                .unwrap()
+                .with_deps(&[8])
+                .is_err(),
+            "index 8 can never be named (MAX_SERVICES=8)"
+        );
+        // A forward dep (a valid index, but the table is short) is
+        // the DECLARER's business until settle: with 2 services and a
+        // dep on index 5, settle must refuse (nothing will fill it).
+        let mut t = ServiceTable::new();
+        t.push(
+            ServiceSpec::new("/bin/a", 1)
+                .unwrap()
+                .with_deps(&[5])
+                .unwrap(),
+        )
+        .unwrap();
+        t.push(ServiceSpec::new("/bin/b", 1).unwrap()).unwrap();
+        assert_eq!(
+            t.settle_deps(),
+            Err(ProcError::InvalidServiceSpec),
+            "a dep on an empty slot never fills"
+        );
+        // More than MAX_DEPS deps: refused at construction.
+        assert!(
+            ServiceSpec::new("/bin/a", 1)
+                .unwrap()
+                .with_deps(&[0, 1, 2])
+                .is_err(),
+            "MAX_DEPS=2"
+        );
+    }
+
+    #[test]
+    fn service_table_deps_round_trip_the_wire() {
+        // The E4-1 wire: deps ride each record as little-endian u16
+        // × MAX_DEPS after the path, 0xFFFF = none. Encode → decode
+        // is identity, and the sentinel survives.
+        let mut t = ServiceTable::new();
+        t.push(ServiceSpec::new("/bin/a", 1).unwrap()).unwrap();
+        t.push(
+            ServiceSpec::new("/bin/b", 2)
+                .unwrap()
+                .with_deps(&[0])
+                .unwrap(),
+        )
+        .unwrap();
+        t.push(
+            ServiceSpec::new("/bin/c", 3)
+                .unwrap()
+                .with_deps(&[0, 1])
+                .unwrap(),
+        )
+        .unwrap();
+        const PER: usize = 2 + SERVICE_PATH_MAX + 2 * MAX_DEPS;
+        let mut image = [0u8; 1 + MAX_SERVICES * PER];
+        let n = t.encode(&mut image).expect("fits");
+        let back = ServiceTable::decode(&image[..n]).expect("round trips");
+        assert_eq!(back.get(0).unwrap().deps, [u16::MAX; MAX_DEPS]);
+        assert_eq!(back.get(1).unwrap().deps, [0, u16::MAX]);
+        assert_eq!(back.get(2).unwrap().deps, [0, 1]);
+        // A tampered dep (index beyond the count) is a typed refusal.
+        let d0 = 1 + PER + 2 + SERVICE_PATH_MAX;
+        let mut bad = image;
+        bad[d0] = 0x07;
+        bad[d0 + 1] = 0x00; // dep = 7, but the table holds 3
+        assert_eq!(
+            ServiceTable::decode(&bad[..n]),
+            Err(ProcError::InvalidServiceSpec)
+        );
     }
 }

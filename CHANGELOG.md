@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased] — the E4-1 slice: the dependency DAG — ADR-0053's LAST named residual closes
+
+- `ServiceSpec.deps: [u16; 2]` (MAX_DEPS=2, sentinel 0xFFFF) +
+  `with_deps` (construction-time range check) + `settle_deps`
+  (forward refs, cycles) + `reorder_topological` (Kahn,
+  declaration-stable ties, no_std fixed buffers).
+- The wire grows 4 bytes/record (deps as LE u16 ×2 after the
+  path, stride 130 → 134); `decode` refuses deps beyond the table.
+- The split kept: the kernel reorders BEFORE the encode; the blob
+  ignores the dep fields and walks — policy in the core, mechanism
+  in the blob. Cycles/self-deps are the typed `ServiceCycle`.
+- The kmain lane declares the table OUT of order (target first,
+  forward dep on the shell), reorders, asserts the shell leads,
+  walks the SAME E2-3 walker; `[E4-1] table-dag` greps in boot.sh.
+- 6 new host tests (reorder, cycles, identity, diamond, refusals,
+  wire round-trip). 1017 green, `--verify` PASS (37 s), fmt clean.
+- With this every ADR-0053 residual is closed: corpus (E2-2),
+  marshal pin + backoff (E3-1), DAG (E4-1).
+
 ## [Unreleased] — the E3-1 hardening slice: the marshal pin + the restart backoff
 
 - `check-blob-deltas.py` third arm: the mode-2 marshal's exact

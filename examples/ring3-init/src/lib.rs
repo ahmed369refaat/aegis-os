@@ -376,7 +376,11 @@ _ring3_start:
        page by the kernel (the policy core's ServiceTable::encode —
        the layout the host tests pin): byte 0 = count, then per
        service: budget at +0, path_len at +1, the NUL-padded path at
-       +2, stride 130. For each service, fork, the exec child execve's the
+       +2, deps as little-endian u16 x2 at +130, stride 134 (the
+       E4-1 wire). The walker IGNORES the deps fields — the kernel
+       reorders the table BEFORE the encode (policy in the core,
+       mechanism in the blob), so the walk order IS the dependency
+       order by construction. For each service, fork, the exec child execve's the
        TABLE's path (not a hardcoded string) → the parent mmaps a
        FRESH wstatus target (the CoW rule, per cycle) → blocking
        wait4 reaps → wstatus 0 verified → [the E3-1b restart backoff:
@@ -472,7 +476,9 @@ _ring3_start:
     inc r13d
     cmp r13d, r10d
     jge 74f                           /* the table is done */
-    add r11, 130                      /* the next record */
+    add r11, 134                      /* the next record (the E4-1
+                                          wire: budget 1 + path_len 1
+                                          + path 128 + deps 4) */
     jmp 67b
 74: mov eax, 231                      /* exit_group(0): the whole table
                                           walked, every run verified */

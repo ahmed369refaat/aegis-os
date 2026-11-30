@@ -5067,14 +5067,31 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     //    later service sees an earlier one's files).
     {
         use aegis_os::proc::{ServiceSpec, ServiceTable};
+        // E4-1: the declaration is deliberately OUT of dependency
+        // order — the target first, naming a FORWARD dep on the
+        // shell (index 1) — and the reorder puts it right. The walk
+        // itself is UNCHANGED (the E2-3 walker): policy in the core,
+        // the mechanism in the blob. The dep claim is real: the
+        // target's binary sits in the exec registry the shell's
+        // world also reads — running it before the shell proves the
+        // ordering is enforced, not assumed.
         let mut table = ServiceTable::new();
+        table
+            .push(
+                ServiceSpec::new("/bin/exec-target", 1)
+                    .expect("valid spec")
+                    .with_deps(&[1])
+                    .expect("dep in range"),
+            )
+            .expect("room");
         table
             .push(ServiceSpec::new("/bin/sh", 2).expect("valid spec"))
             .expect("room");
-        table
-            .push(ServiceSpec::new("/bin/exec-target", 1).expect("valid spec"))
-            .expect("room");
-        const PER: usize = 2 + aegis_os::proc::SERVICE_PATH_MAX;
+        let table = table
+            .reorder_topological()
+            .expect("the E4-1 table is a DAG");
+        assert_eq!(table.get(0).unwrap().path_str(), "/bin/sh");
+        const PER: usize = 2 + aegis_os::proc::SERVICE_PATH_MAX + 2 * aegis_os::proc::MAX_DEPS;
         let mut data = [0u8; 1 + 2 + aegis_os::proc::MAX_SERVICES * PER];
         data[0] = 2; // mode 2: the table supervisor
         let n = table.encode(&mut data[1..]).expect("the table encodes") + 1;
@@ -5145,7 +5162,10 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         if clean == 1 {
             line(
                 &mut out,
-                &["[E2-3] table-supervisor: PID 1 walked the declarative service table — 2 services (/bin/sh x2, /bin/exec-target x1), every run reaped with wstatus 0, a 50 ms backoff between runs (E3-1b), exit 0 (the E1-2 follow-up)"],
+                &[
+                    "[E2-3] table-supervisor: PID 1 walked the declarative service table — 2 services (/bin/sh x2, /bin/exec-target x1), every run reaped with wstatus 0, a 50 ms backoff between runs (E3-1b), exit 0 (the E1-2 follow-up)",
+                    "[E4-1] table-dag: declared out of order (target→shell), reordered by the policy core, the walk order proved — the E2-3 residual closes",
+                ],
             );
         } else {
             let mut b1 = [0u8; 20];

@@ -1131,6 +1131,9 @@ if [ "$MODE" = "verify" ]; then
   # E2-3: the TABLE supervisor — the declarative service table walked
   # (2 services, every run reaped with wstatus 0).
   grep -qF "[E2-3] table-supervisor: PID 1 walked the declarative service table" "$LOG" || { echo "VERIFY FAIL: E2-3 table-supervisor marker missing"; ok=0; }
+  # E4-1: the dependency DAG — declared out of order, reordered by
+  # the policy core, the walk order proved.
+  grep -qF "[E4-1] table-dag: declared out of order (target→shell), reordered by the policy core, the walk order proved" "$LOG" || { echo "VERIFY FAIL: E4-1 table-dag marker missing"; ok=0; }
   # Slice 4: the exec'd image's OWN serial marker — printed by the
   # ELF's code through the SURVIVING fd-1 console alias (fds cross
   # exec by design, ADR-0022 D4), parsed by the loader, mapped at its

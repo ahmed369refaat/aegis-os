@@ -1,6 +1,6 @@
 # ADR-0053: E2 — the driver wire-fuzz corpus (R1 closed) and the declarative service table
 
-- Status: Accepted (E2-2 / E2-3) + the E3-1 hardening slice (the marshal pin, the restart backoff)
+- Status: Accepted (E2-2 / E2-3 / E4-1) — the hardening slice landed and the LAST named residual (the dependency DAG) is closed
 - Date: 2026-11-30
 - Files: `kernel-x86_64/src/drvstack/vnet.rs` (+1 corpus test),
   `kernel-x86_64/src/drvstack/gpudom.rs` (+2), `kernel-x86_64/src/drvstack/hdadom.rs`
@@ -186,8 +186,12 @@ Two of the three named residuals closed, one slice:
    the number of sleeps is Σ(budget−1) per service — pinned by the
    new host test `service_table_backoff_count_is_gaps_not_runs`
    (the E2-3 lane's exact table: 3 runs, 1 sleep).
-3. **NOT done: the dependency DAG** — still needs the VFS watcher
-   (unchanged residual).
+3. **The dependency DAG (E4-1, the next slice)** — closed WITHOUT
+   the watcher: the realization is that the watcher was only needed
+   for EVENT-driven readiness (a service signals "I am up"). The
+   DAG as DECLARED ordering — "run B after A completes its budget"
+   — needs only the reorder the core can already compute. See the
+   E4-1 section below.
 
 Verified: `[E2-3]` marker prints with the backoff named, no
 nanosleep refusals in the boot log, `--verify` **BOOT VERIFY: PASS**
@@ -197,3 +201,50 @@ After the fix, re-verified end to end: the E2-3 marker prints (2
 services, every run reaped wstatus 0), the E1-2 lane still green,
 the guard selftest still terminal, `--verify` **BOOT VERIFY: PASS**
 (37 s), 1010 host tests green, fmt clean.
+
+## The E4-1 slice: the dependency DAG — the LAST residual closes
+
+The residual said the DAG "needs the VFS watcher" — that was true
+only for the event-driven form (a service signals readiness). The
+DECLARED form — run B after A's budget completes — needs nothing
+the core lacks, and it is the form an init system's `After=` uses.
+Landed:
+
+1. **The core** (`src/proc.rs`): `ServiceSpec.deps: [u16; 2]`
+   (MAX_DEPS=2, sentinel 0xFFFF), `with_deps` (range-checked at
+   construction), `settle_deps` (forward refs + cycle check), and
+   `reorder_topological` — Kahn's algorithm with a
+   declaration-order scan (no_std, fixed buffers). Ties break by
+   declaration, so a dep-free table reorders to ITSELF: the E2-3
+   walk order is preserved byte-for-byte. Cycles and self-deps are
+   the new typed `ProcError::ServiceCycle`.
+2. **The wire**: each record grows 4 bytes — deps as two
+   little-endian u16s after the path, stride 130 → 134. The
+   dependency-free image is unchanged in meaning (the sentinel
+   rides every field). `decode` refuses a tampered dep that names
+   an index beyond the table.
+3. **The split, kept**: the BLOB ignores the dep fields entirely.
+   The kernel reorders the table BEFORE the encode, so the walk
+   order IS the dependency order by construction — policy in the
+   core, mechanism in the blob. The blob's only change is the
+   stride constant.
+4. **The lane**: the kmain step now declares the table
+   deliberately OUT of order (the target first, naming a FORWARD
+   dep on the shell at index 1), reorders, asserts the shell leads,
+   and walks the SAME E2-3 walker. The `[E4-1] table-dag` marker
+   greps in boot.sh.
+
+Host tests (6 new): the reorder of an out-of-order pair, 2-cycles
+and self-deps and a 3-cycle refused, the dep-free identity (the
+E2-3 lane's exact table), the diamond with declaration-stable
+ties, construction/settle refusals (out-of-range, forward-never-
+filled, too-many-deps), and the wire round-trip with the sentinel
+and the tampered-dep refusal.
+
+Verified: `[E2-3]` and `[E4-1]` markers both print, `--verify`
+**BOOT VERIFY: PASS** (37 s), 1017 host tests green, fmt clean.
+
+With this, every residual named by this ADR is closed: the corpus
+(E2-2), the marshal pin and the backoff (E3-1), the DAG (E4-1).
+The natural next round is elsewhere (the round-E checklist), not
+here — the service-table story is done.
