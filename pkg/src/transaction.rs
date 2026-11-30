@@ -555,7 +555,12 @@ impl<'a> Transaction<'a> {
         Ok(manifest)
     }
 
-    fn reverify_staged(&mut self, stage: &Path, want: &[u8; 32]) -> Result<()> {
+    /// E0-3: `pub(crate)` (was private): the racing-writer test
+    /// proves BOTH directions of the TOCTOU valve directly — the
+    /// design was documented (THREAT_MODEL §5), the test was not.
+    /// Pure I/O (open, read, hash, constant-time compare); no new
+    /// capability surface.
+    pub(crate) fn reverify_staged(&mut self, stage: &Path, want: &[u8; 32]) -> Result<()> {
         let fd = self.fs.open(stage, OpenFlags::RDONLY)?;
         let mut h = sha256::Sha256::new();
         let mut buf = [0u8; limits::IO_CHUNK];

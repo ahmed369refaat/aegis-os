@@ -1354,4 +1354,58 @@ mod dbtx {
         let (code, out) = run(&mut fs, &[b"update"]);
         assert_eq!(code, 0, "same-epoch update: {out}");
     }
+
+    /// E0-3 (closing the TOCTOU test gap): the `reverify_staged`
+    /// valve — the fresh-open re-hash between staging and the rename —
+    /// had its DESIGN documented (THREAT_MODEL §5) but NO direct
+    /// test. This proves BOTH directions on the real valve:
+    /// a staged file whose bytes match the manifest hash passes, and
+    /// a RACING WRITER that flips one byte between the staging write
+    /// and the fresh-open re-hash is REFUSED with the typed
+    /// HashMismatch ("staged file changed between write and verify").
+    #[test]
+    fn reverify_staged_refuses_a_racing_writer_and_passes_the_honest_one() {
+        use crate::transaction::Transaction;
+        let mut fs = MemFs::new();
+        fs.mkdirp(b"/pkg");
+        fs.mkdirp(b"/pkg/stage");
+        // the honest staged file + its true hash
+        let content = b"the staged bytes, exactly as the extractor wrote them";
+        let mut want = [0u8; 32];
+        {
+            let mut h = sha256::Sha256::new();
+            h.update(content);
+            h.finish(&mut want);
+        }
+        fs.put_file(b"/pkg/stage/0001", content, 0o600);
+        let paths = PkgPaths::new(b"/pkg").unwrap();
+        {
+            let mut tx = Transaction::begin(&mut fs, &paths).expect("begin");
+            // the honest file re-verifies clean (the fresh open reads
+            // the same bytes the hash was taken over)
+            let honest = Path::from_bytes(b"/pkg/stage/0001").unwrap();
+            tx.reverify_staged(&honest, &want)
+                .expect("the honest staged file passes the fresh-open re-hash");
+            tx.commit().expect("commit");
+        }
+        // the racing writer: the SAME stage path, but a byte flips
+        // AFTER the manifest hash was computed (between the staging
+        // write and the re-open — the exact TOCTOU window).
+        let mut tampered = content.to_vec();
+        tampered[7] ^= 0x01;
+        fs.put_file(b"/pkg/stage/0002", &tampered, 0o600);
+        {
+            let mut tx = Transaction::begin(&mut fs, &paths).expect("begin");
+            let raced = Path::from_bytes(b"/pkg/stage/0002").unwrap();
+            let err = tx
+                .reverify_staged(&raced, &want)
+                .expect_err("the racing writer's flip MUST be refused");
+            assert_eq!(
+                err.kind(),
+                ErrorKind::HashMismatch,
+                "the typed refusal, not a panic or a silent pass: {err}"
+            );
+            tx.commit().expect("commit (the stage is expendable)");
+        }
+    }
 }
