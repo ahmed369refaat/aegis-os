@@ -92,6 +92,20 @@ impl Scheduler {
         Err(SchedError::TableFull)
     }
 
+    /// E0-1b DIAGNOSTIC: enumerate the still-runnable entities through
+    /// the callback, returning the count. A boot-step settle can then
+    /// name its leftovers instead of reasoning about ghosts.
+    pub fn debug_runnable_list(&self, f: &mut dyn FnMut(u32, u64)) -> u32 {
+        let mut n = 0;
+        for slot in self.entities.iter().flatten() {
+            if slot.runnable {
+                f(slot.domain_id, slot.vruntime);
+                n += 1;
+            }
+        }
+        n
+    }
+
     pub fn unregister(&mut self, domain_id: u32) -> Result<(), SchedError> {
         for slot in self.entities.iter_mut() {
             if matches!(slot, Some(e) if e.domain_id == domain_id) {

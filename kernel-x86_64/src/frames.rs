@@ -77,9 +77,24 @@ pub fn slid_pool_base(draw: u64, top_of_low: u64) -> u64 {
     // the tick in the race window the COW test's own comment warns
     // about ("a tick stealing the child mid-run would race the
     // exits"). The capped range [0, 8 MiB) was verified stable across
-    // the boot matrix (the zero slide carries 140+ pre-KASLR boots);
-    // the full-range slide stays an OPEN follow-up: the determinism
-    // assumption itself is the bug, not the slide.
+    // the boot matrix (the zero slide carries 140+ pre-KASLR boots).
+    //
+    // E0-1b (the deepened investigation, 2026-11-30): the failure was
+    // re-reproduced DETERMINISTICALLY at slide=32 MiB — and it is NOT
+    // a tick race (masking the timer across the whole fork/CoW step
+    // does not cure it). The QEMU `-d int` trace shows only TEN
+    // exceptions in the whole boot — no crash, no stray fault: the
+    // forker and its child simply never exit. The scheduler is CLEAN
+    // after the storm step (a runnable-list dump shows 0 entities),
+    // fork_process succeeds (no ESRCH/EAGAIN diagnostic fired), and
+    // the dispatcher logs ZERO picks for domains 27/28 — the parent
+    // never reaches its yield, or the yield finds no alternative
+    // because the child never becomes the fair pick. The failure is a
+    // HARD, position-dependent hang in the fork→child-first-run path,
+    // reproducible on demand but not yet root-caused. The cap stays
+    // 8 MiB (the verified-stable boundary); the reproducer is
+    // scripts/race-matrix.sh + the forced-slide patch, and the finding
+    // is recorded in ADR-0046 as an OPEN, now-deterministic follow-up.
     const SLIDE_CAP_BYTES: u64 = 8 * 1024 * 1024;
     let room = top_of_low
         .saturating_sub(POOL_BASE + KERNEL_POOL_LEN)
