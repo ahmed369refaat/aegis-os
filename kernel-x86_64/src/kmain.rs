@@ -5056,6 +5056,111 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         }
     }
 
+    // ── E2-3: the TABLE supervisor — the declarative service table
+    //    (ADR-0051's named follow-up). The policy core's
+    //    ServiceTable encodes TWO services onto the data page —
+    //    /bin/sh budget 2, /bin/exec-target budget 1, three verified
+    //    runs total — and the mode-2 blob WALKS it: per service, the
+    //    fork → execve-the-table's-path → blocking wait4 reap →
+    //    wstatus-0 verify → respawn-to-budget cycle, then the next
+    //    service. The declaration order IS the dependency order (a
+    //    later service sees an earlier one's files).
+    {
+        use aegis_os::proc::{ServiceSpec, ServiceTable};
+        let mut table = ServiceTable::new();
+        table
+            .push(ServiceSpec::new("/bin/sh", 2).expect("valid spec"))
+            .expect("room");
+        table
+            .push(ServiceSpec::new("/bin/exec-target", 1).expect("valid spec"))
+            .expect("room");
+        const PER: usize = 2 + aegis_os::proc::SERVICE_PATH_MAX;
+        let mut data = [0u8; 1 + 2 + aegis_os::proc::MAX_SERVICES * PER];
+        data[0] = 2; // mode 2: the table supervisor
+        let n = table.encode(&mut data[1..]).expect("the table encodes") + 1;
+        let sp = match mm::user::spawn_user_blob(
+            &mut k,
+            &mut pool,
+            3,
+            aegis_os::profile::service_profile(),
+            RING3_INIT,
+            &data[..n],
+        ) {
+            Ok(sp) => sp,
+            Err(_) => {
+                line(
+                    &mut out,
+                    &["[E2-3] table-supervisor: ERROR: spawn failed; halting"],
+                );
+                hw::halt_forever();
+            }
+        };
+        // Linux numbers, like every supervisor step (fork 57 /
+        // execve 59 / wait4 61 / mmap 9 / exit_group 231).
+        let _ = k.set_domain_abi(3, aegis_os::syscall::Abi::Linux);
+        let kernel_cr3 = hw::read_cr3();
+        sp.run.tables.activate();
+        crate::sched::context::begin(sp.run);
+        crate::sched::context::launch(&sp.ctx);
+        hw::write_cr3(kernel_cr3);
+        // The drain: exactly ONE clean exit — the supervisor's own
+        // (the three service runs were reaped inside its wait4
+        // loops; the exec'd children's exits never reach the
+        // mailbox).
+        let mut clean = 0usize;
+        let mut bad: Option<(u32, u64)> = None;
+        if let Some(run) = crate::sched::context::try_take() {
+            match run.exit {
+                crate::sched::context::ExitKind::Exited(0) => clean += 1,
+                crate::sched::context::ExitKind::Exited(c) => bad = Some((run.domain, c)),
+                _ => bad = Some((run.domain, u64::MAX)),
+            }
+            mm::user::destroy_user(&mut k, &mut pool, run.domain);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, run.domain);
+        }
+        while let Some((dom, exit)) = crate::sched::park::completed_drain() {
+            match exit {
+                crate::sched::context::ExitKind::Exited(0) => clean += 1,
+                crate::sched::context::ExitKind::Exited(c) => bad = bad.or(Some((dom, c))),
+                _ => bad = bad.or(Some((dom, u64::MAX))),
+            }
+            mm::user::destroy_user(&mut k, &mut pool, dom);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+        }
+        if let Some((dom, c)) = bad {
+            let mut b1 = [0u8; 20];
+            let mut b2 = [0u8; 20];
+            line(
+                &mut out,
+                &[
+                    "[E2-3] table-supervisor: ERROR: dom=",
+                    strutil::dec(u64::from(dom), &mut b1),
+                    " exit=",
+                    strutil::dec(c, &mut b2),
+                    "; halting",
+                ],
+            );
+            hw::halt_forever();
+        }
+        if clean == 1 {
+            line(
+                &mut out,
+                &["[E2-3] table-supervisor: PID 1 walked the declarative service table — 2 services (/bin/sh x2, /bin/exec-target x1), every run reaped with wstatus 0, exit 0 (the E1-2 follow-up)"],
+            );
+        } else {
+            let mut b1 = [0u8; 20];
+            line(
+                &mut out,
+                &[
+                    "[E2-3] table-supervisor: ERROR: expected 1 clean exit (the supervisor's own), saw ",
+                    strutil::dec(clean as u64, &mut b1),
+                    "; halting",
+                ],
+            );
+            hw::halt_forever();
+        }
+    }
+
     // ── 13. the terminal guard-page proof: the write must #PF, the
     // dispatch must confirm CR2 is exactly the guard page, print the
     // marker, and power off cleanly (CI greps it). Reached only when

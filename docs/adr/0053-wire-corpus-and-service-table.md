@@ -1,6 +1,6 @@
 # ADR-0053: E2 — the driver wire-fuzz corpus (R1 closed) and the declarative service table
 
-- Status: Accepted (E2-2) / Partial (E2-3 — the in-VM walk has an open execve-ENOET bug; the core, the corpora, and the blob code are in)
+- Status: Accepted (E2-2 / E2-3) — the marshal bug is closed (this revision)
 - Date: 2026-11-30
 - Files: `kernel-x86_64/src/drvstack/vnet.rs` (+1 corpus test),
   `kernel-x86_64/src/drvstack/gpudom.rs` (+2), `kernel-x86_64/src/drvstack/hdadom.rs`
@@ -122,25 +122,51 @@ the `--verify` grep demands the marker.
 
 - Host: core 574 (3 new table tests), kernel 351 (5 new corpus
   tests); the full suite green.
-- Lane: `--verify` — `BOOT VERIFY: PASS` (the E2-3 in-VM step is
-  REVERTED from kmain this round — see the open bug below).
+- Lane: `--verify` — `[E2-3] table-supervisor: PID 1 walked the
+  declarative service table` + `BOOT VERIFY: PASS`.
 
-## The open bug (E2-3, named honestly)
+## The marshal bug (E2-3) — CLOSED, the root cause
 
-The mode-2 walk fails in the VM: the FIRST service's execve answers
-`-ENOENT` (the child exits 50+2, the supervisor names it 262). The
-debug lane (serial captured; `scripts/e2-debug-boot.sh` reproduces)
-shows: the parent marshals the record's path to data+0x600 (past the
-261-byte table image), forks; the child's argv stores CoW-fault and
-are serviced; then `execve(0x403600)` refuses ENOENT. The layout was
-checked twice by hand (count@data+1 after the mode byte; record i at
-+1+i*130 within the encode slice; path at record+2; blob reads the
-same). Suspects not yet ruled out: the marshal's `rep movsb` operand
-state across the fork boundary, or a second marshal for service 1
-clobbering the child's view. NEXT STEP: hexdump the data page at the
-execve refusal (one serial print in the blob at label 72), or host-
-test the marshal against `ServiceTable::decode` output. The kmain
-step + boot.sh marker are saved in `/tmp/e2-3-kmain-block.rs` and
-this ADR; re-land them when the bug closes. Everything ELSE in this
-ADR (the corpora, the core table, the blob's mode-2 code path) is
-in and green on the host.
+The first service's execve answered `-ENOENT` (the child exited
+50+|2|; the supervisor named 262). The root cause was one swapped
+operand pair in the mode-2 path marshal:
+
+```asm
+lea rdi, [r11 + 2]   /* intended: the record's path bytes  */
+mov rsi, 0x00403600  /* intended: the exec path area       */
+rep movsb            /* copies RSI -> RDI, the OTHER way   */
+```
+
+`movsb` copies **RSI to RDI**. With the pair swapped it copied 128
+zero bytes FROM the (still empty) exec area 0x403600 OVER the
+record's path field — destroying "/bin/sh" in the shared page — and
+left 0x403600 all zeros. The child then execve'd a zero-length
+path: ENOENT, exactly as observed. (The intermediate diagnostics
+were honest but misleading: the CoW argv faults WERE serviced; the
+earlier "marshal dst overlaps the table image" theory was wrong —
+0x403600 was already clear of the 261-byte image, and the address
+move was a no-op for the bug.)
+
+The fix is the operand pair in the documented direction:
+
+```asm
+lea rsi, [r11 + 2]   /* SOURCE: the record's path bytes */
+mov rdi, 0x00403600  /* DEST: the exec path area        */
+mov rcx, 128
+rep movsb
+```
+
+The lesson, recorded here because it generalizes: the E1-2/mode-1
+blob built its path with PLAIN STORES (no direction to get wrong);
+the moment mode-2 introduced a block COPY in assembly, the operand
+order became a silent failure — the copy "succeeded" (no fault, no
+refusal) in the wrong direction. A marshal in asm wants either
+plain stores or a comment naming the DIRECTION on every `rep movs*`,
+which this code now carries. A future round can add a host-side
+marshal test against `ServiceTable::decode` output (the named
+hardening) so the direction is pinned mechanically too.
+
+After the fix, re-verified end to end: the E2-3 marker prints (2
+services, every run reaped wstatus 0), the E1-2 lane still green,
+the guard selftest still terminal, `--verify` **BOOT VERIFY: PASS**
+(37 s), 1010 host tests green, fmt clean.

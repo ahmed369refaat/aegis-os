@@ -1128,6 +1128,9 @@ if [ "$MODE" = "verify" ]; then
   # E1-2: the service supervisor — the restart policy live (fork,
   # execve, wait4 reap, FORK AGAIN, 3 verified runs).
   grep -qF "[E1-2] supervisor: PID 1 ran /bin/sh 3 times" "$LOG" || { echo "VERIFY FAIL: E1-2 supervisor restart-policy marker missing"; ok=0; }
+  # E2-3: the TABLE supervisor — the declarative service table walked
+  # (2 services, every run reaped with wstatus 0).
+  grep -qF "[E2-3] table-supervisor: PID 1 walked the declarative service table" "$LOG" || { echo "VERIFY FAIL: E2-3 table-supervisor marker missing"; ok=0; }
   # Slice 4: the exec'd image's OWN serial marker — printed by the
   # ELF's code through the SURVIVING fd-1 console alias (fds cross
   # exec by design, ADR-0022 D4), parsed by the loader, mapped at its

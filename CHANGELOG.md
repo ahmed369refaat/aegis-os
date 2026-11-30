@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased] — the E2 round: the wire-fuzz corpus and the declarative service table
+## [Unreleased] — the E2 round: the wire-fuzz corpus and the declarative service table (E2-3 COMPLETE)
 
 **E2-2 (ADR-0053, closing E0's R1):** the ext2-style corpus discipline
 for the three drivers that rode the domain-step probes — vnet (6000
@@ -24,9 +24,10 @@ refuses truncated/tampered images typed, including smuggled longer
 paths). The init blob's MODE 2 walks it: per service, fork → execve
 the TABLE's path (marshalled from the record — policy is data, not
 code) → CoW-fresh wstatus mmap → blocking wait4 → verify wstatus 0 →
-respawn to budget → next service. Modes 0/1 unchanged. The in-VM walk has an OPEN bug (the first service's execve answers
--ENOENT; the kmain step is reverted this round — ADR-0053 names it,
-the debug script reproduces it, the fix is the next slice).
+respawn to budget → next service. Modes 0/1 unchanged. The in-VM walk is GREEN: the interim ENOENT was a swapped RSI/RDI
+`rep movsb` in the path marshal (the copy ran backwards and zeroed
+the record); root-caused, fixed, and recorded in ADR-0053. The
+`--verify` lane greps the E2-3 marker.
 
 
 ## [Unreleased] — the K28 round: the connection FLAGS, the hostile battery, and the zero-vulnerability live proof

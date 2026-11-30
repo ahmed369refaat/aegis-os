@@ -402,12 +402,16 @@ _ring3_start:
     movzx ebx, byte ptr [r11]         /* the budget */
     test ebx, ebx
     jz 83f                            /* a zero budget is malformed */
-    /* copy the path into the exec area at data+0x100 (the record's
+    /* copy the path into the exec area at data+0x600 (the record's
        NUL-padded 128 bytes are already a C string in place — but the
        exec child needs argv built too, so marshal here: path at
-       data+0x100, argv[0] pointing at it) */
-    lea rdi, [r11 + 2]                /* the record's path bytes */
-    mov rsi, 0x00403600               /* the exec path area (past the table image: encode occupies 0x403001..0x403106 for 8 services max; 0x403600 is clear) */
+       data+0x600, argv[0] pointing at it). movsb copies RSI -> RDI:
+       the SOURCE is the record's path bytes, the DESTINATION is the
+       exec area (the E2-3 open bug was exactly this pair swapped —
+       it copied the empty exec area over the record and execve'd a
+       zero path, ENOENT). */
+    lea rsi, [r11 + 2]                /* SOURCE: the record's path bytes */
+    mov rdi, 0x00403600               /* DEST: the exec path area (past the table image: encode occupies 0x403001..0x403106 for 8 services max; 0x403600 is clear) */
     mov rcx, 128
     rep movsb
 68: /* ── one run: fork the service ── */
