@@ -138,6 +138,22 @@ gcc -ffreestanding -nostdlib -nostartfiles -static -O2 -mgeneral-regs-only \
 # bytes (and the loader reads headers only; the NOLOAD tail keeps the
 # file small enough to ride the 12-KiB repo ceiling).
 strip --strip-all kernel-x86_64/blob/netcatd.bin
+
+# E1-1: libaegis — the libc subset (malloc free-list + stdio subset +
+# the string family) with its acceptance program, built with the SAME
+# gcc recipe (-mgeneral-regs-only: no FPU/SSE in this ring 3), linked
+# at the CANONICAL cage's vaddrs. The kernel's libc-test step spawns it
+# and greps its stdout; the exit code carries the step number on fail.
+echo "==> [0e2/4] building libaegis (the libc subset) + its acceptance program"
+gcc -ffreestanding -nostdlib -nostartfiles -static -O2 -mgeneral-regs-only \
+    -T "userland/libaegis/libaegis.ld" \
+    -o "kernel-x86_64/blob/libaegis-test.elf" \
+    "userland/libaegis/libaegis.c" "userland/libaegis/libaegis-test.c" \
+    2>&1 | grep -v "build-id" || true
+[ -s "kernel-x86_64/blob/libaegis-test.elf" ] || { echo "FATAL: libaegis test build failed"; exit 1; }
+strip --strip-all kernel-x86_64/blob/libaegis-test.elf
+[ "$(readelf -lW kernel-x86_64/blob/libaegis-test.elf | grep -c '^  LOAD')" -ge 2 ] \
+    || { echo "FATAL: libaegis image lost its PT_LOADs"; exit 1; }
 [ "$(readelf -lW kernel-x86_64/blob/netcatd.bin | grep -c '^  LOAD')" = 2 ] \
     || { echo "FATAL: the net client image lost a PT_LOAD"; exit 1; }
 if objdump -d kernel-x86_64/blob/netcatd.bin | grep -q '%xmm\|%ymm\|%zmm\|%st('; then
@@ -1095,6 +1111,14 @@ if [ "$MODE" = "verify" ]; then
   # refusals, and the rerouted fd path.
   grep -qF "[M3] pipe: 64 bytes cross-domain byte-exact" "$LOG" || { echo "VERIFY FAIL: M3 pipe marker missing"; ok=0; }
   grep -qF "[M3] linux-abi: v1 entry live" "$LOG" || { echo "VERIFY FAIL: M3 linux-abi marker missing"; ok=0; }
+  # E1-1: the libc subset's own proof markers (the acceptance program's
+  # stdout + the step's exit-0 verdict)
+  grep -qF "[LIBC] malloc: 16 small blocks + churn verified" "$LOG" || { echo "VERIFY FAIL: libaegis small-class marker missing"; ok=0; }
+  grep -qF "[LIBC] malloc: large 8-KiB block mapped, verified, freed" "$LOG" || { echo "VERIFY FAIL: libaegis large-class marker missing"; ok=0; }
+  grep -qF "[LIBC] string: strlen/memset/memcpy verified" "$LOG" || { echo "VERIFY FAIL: libaegis string marker missing"; ok=0; }
+  grep -qF "[LIBC] fmt: putu32(48879)=48879" "$LOG" || { echo "VERIFY FAIL: libaegis decimal formatter marker missing"; ok=0; }
+  grep -qF "[LIBC] fmt: put_hex(0xdeadbeefcafe)=deadbeefcafe" "$LOG" || { echo "VERIFY FAIL: libaegis hex formatter marker missing"; ok=0; }
+  grep -qF "[LIBC] libaegis: exit 0" "$LOG" || { echo "VERIFY FAIL: libaegis verdict marker missing"; ok=0; }
   grep -qF "[M3] init: PID 1's wait4 loop drained" "$LOG" || { echo "VERIFY FAIL: init wait4-loop marker missing (Phase 7)"; ok=0; }
   # Slice 4: the exec'd image's OWN serial marker — printed by the
   # ELF's code through the SURVIVING fd-1 console alias (fds cross

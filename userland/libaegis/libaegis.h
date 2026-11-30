@@ -1,0 +1,87 @@
+/* libaegis.h — the AegisOS libc subset (E1-1, the userland product
+ * round). A freestanding-friendly layer over the kernel's internal
+ * ABI (the v0.4 hybrid the spawned domains speak): malloc/free over
+ * a page-granular arena mmap, a stdio subset (stdout/stderr write,
+ * a fixed-width decimal + hex formatter), the string/memory family,
+ * and the syscall trampolines the other layers build on.
+ *
+ * CONSTRAINTS (this kernel's ring 3): NO FPU/SSE state — everything
+ * is integer C; every allocation is page-aligned (the kernel's mmap
+ * granularity); no threads, no environment block, no locales — the
+ * subset the shell, the pkg and the service blobs actually need.
+ */
+#ifndef LIBAEGIS_H
+#define LIBAEGIS_H
+
+typedef unsigned char  u8;
+typedef unsigned short u16;
+typedef unsigned int   u32;
+typedef unsigned long  u64;
+typedef signed char    i8;
+typedef short          i16;
+typedef int            i32;
+typedef long           i64;
+typedef unsigned long  size_t;
+typedef long           ssize_t;
+typedef long           ptrdiff_t;
+
+/* ── the raw syscall ABI ── */
+static inline i64 sys6(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e)
+{
+    i64 ret;
+    register i64 r10 __asm__("r10") = d;
+    register i64 r8 __asm__("r8") = e;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+/* the internal op numbers (kernel-x86_64/src/syscall.rs) */
+#define SYS_READ        0
+#define SYS_WRITE       1
+#define SYS_OPEN        2
+#define SYS_CLOSE       3
+#define SYS_MMAP        4
+#define SYS_MUNMAP      5
+#define SYS_PIPE        12
+#define SYS_DUP         13
+#define SYS_MKDIR       16
+#define SYS_UNLINK      17
+#define SYS_FORK        18
+#define SYS_EXEC        19
+#define SYS_WAIT        20
+#define SYS_SCHED_YIELD 24
+#define SYS_PIPE_READ   30
+#define SYS_PIPE_WRITE  31
+#define SYS_EXIT        63
+
+/* errno surface (the negative halves of the kernel's -errno) */
+#define EACCES  (-2)
+#define EAGAIN  (-3)
+#define EBADF   (-5)
+#define EEXIST  (-11)
+#define EFAULT  (-9)
+#define EINVAL  (-14)
+#define EISDIR  (-16)
+#define ENOENT  (-1)
+#define ENOMEM  (-12)
+#define ENOSPC  (-15)
+#define ENOSYS  (-20)
+#define EPERM   (-4)
+#define EPIPE   (-6)
+
+void *malloc(size_t n);
+void  free(void *p);
+size_t strlen(const char *s);
+void *memset(void *d, int c, size_t n);
+void *memcpy(void *d, const void *s, size_t n);
+void  u32_to_dec(u32 v, char *out, u32 *len);
+void  u64_to_hex(u64 v, char *out, u32 *len);
+ssize_t puts(const char *s);
+ssize_t putu32(u32 v);
+ssize_t put_hex(u64 v);
+void   exit(int code) __attribute__((noreturn));
+
+#endif /* LIBAEGIS_H */

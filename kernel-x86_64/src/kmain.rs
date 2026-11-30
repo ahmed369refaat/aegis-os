@@ -3154,6 +3154,68 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         );
     }
 
+    // ── E1-1: the libaegis proof — the libc subset runs at ring 3.
+    //      The acceptance program (malloc's small class with churn +
+    //      the large mmap class + the string family + the formatters
+    //      + WRITE(1)) runs under the CANONICAL exec contract; its
+    //      stdout lines are the lane's markers and its exit code
+    //      names the failing step (50..59) — exit 0 is the proof.
+    {
+        static LIBAEGIS_ELF: &[u8] = include_bytes!("../blob/libaegis-test.elf");
+        match mm::user::spawn_user_elf(
+            &mut k,
+            &mut pool,
+            40,
+            aegis_os::profile::service_profile(),
+            1000,
+            100,
+            LIBAEGIS_ELF,
+            &crate::mm::user_layout::CANONICAL,
+        ) {
+            Ok(sp) => {
+                let kernel_cr3 = hw::read_cr3();
+                sp.run.tables.activate();
+                crate::sched::context::begin(sp.run);
+                crate::sched::context::launch(&sp.ctx);
+                hw::write_cr3(kernel_cr3);
+                // the drain: the run slot or the completed mailbox,
+                // exactly once; exit 0 = every libc layer proved.
+                let mut libc_ok = false;
+                loop {
+                    let mut progressed = false;
+                    if let Some(run) = crate::sched::context::try_take() {
+                        libc_ok = matches!(run.exit, crate::sched::context::ExitKind::Exited(0));
+                        mm::user::destroy_user(&mut k, &mut pool, 40);
+                        let _ = crate::sched::preempt::on_exit(&mut k.sched, 40);
+                        progressed = true;
+                    }
+                    while let Some((dom, exit)) = crate::sched::park::completed_drain() {
+                        if dom == 40 {
+                            libc_ok =
+                                matches!(exit, crate::sched::context::ExitKind::Exited(0));
+                        }
+                        mm::user::destroy_user(&mut k, &mut pool, dom);
+                        let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+                        progressed = true;
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+                if libc_ok {
+                    line(&mut out, &["[LIBC] libaegis: exit 0 — malloc (small+churn+large), string, fmt, stdout all verified at CPL=3"]);
+                } else {
+                    line(&mut out, &["[LIBC] libaegis: ERROR: nonzero exit (see the step codes 50..59 above); halting"]);
+                    hw::halt_forever();
+                }
+            }
+            Err(_) => {
+                line(&mut out, &["[LIBC] libaegis: ERROR: spawn refused; halting"]);
+                hw::halt_forever();
+            }
+        }
+    }
+
     // ── 18. ADR-0024 D2: the fork/CoW proof — fork's memory half,
     //      live. The forker (mode 7) mmaps a page, writes a pattern,
     //      forks (the tree clones, every writable page demoted RO on
