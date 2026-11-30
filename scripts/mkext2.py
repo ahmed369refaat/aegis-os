@@ -78,17 +78,18 @@ FS = PART_FIRST * 512
 
 # Superblock at block 1 (byte 1024), for 1KiB blocks. K23 raised the
 # inode count 16 -> 24; P1-2's sixth and seventh fixture files (the
-# netcat and rust-hello packages) raised it to 26: /pkgsrc adds the
-# directory inode 14 plus seven file inodes 15-21; 26 * 128 B = 4
+# netcat and rust-hello packages) raised it to 26, E1-4's eighth file
+# (the libaegis package) to 27: /pkgsrc adds the
+# directory inode 14 plus eight file inodes 15-22; 27 * 128 B = 4
 # blocks (5-8), still clear of the
 # data at 20.
 sb = bytearray(1024)
-struct.pack_into('<I', sb, 0, 26)      # s_inodes_count
+struct.pack_into('<I', sb, 0, 27)      # s_inodes_count
 struct.pack_into('<I', sb, 4, 128)     # s_blocks_count
 struct.pack_into('<I', sb, 20, 1)      # s_first_data_block
 struct.pack_into('<I', sb, 24, 0)      # s_log_block_size (1KiB)
 struct.pack_into('<I', sb, 32, 128)    # s_blocks_per_group
-struct.pack_into('<I', sb, 40, 24)     # s_inodes_per_group
+struct.pack_into('<I', sb, 40, 27)     # s_inodes_per_group
 struct.pack_into('<H', sb, 56, 0xEF53) # s_magic
 struct.pack_into('<I', sb, 76, 1)      # s_rev_level (dynamic)
 struct.pack_into('<H', sb, 88, 128)    # s_inode_size
@@ -134,7 +135,7 @@ for b in range(22, 22 + len(hello_blocks)):
     bb[b >> 3] |= 1 << (b & 7)
 
 # ── K23: /pkgsrc — the repo fixture rides the disk ──
-# The K23 lane's SEVEN provisioning files (pkg-mkrepo's outputs, built
+# The K23 lane's EIGHT provisioning files (pkg-mkrepo's outputs, built
 # by boot.sh step [0g] — P1-2: the three REAL-binary packages ride
 # here too) as byte-exact reads of the blob copies: the
 # kernel image stops carrying package data. The directory is
@@ -149,7 +150,7 @@ pkg_files = []                            # (name, ino, data, first_blk, nblocks
 cursor = pkg_dir_blk + 1
 for i, name in enumerate(
     ['trust', 'r1.repo', 'index.aki', 'r1.hello-1.0.0.akp', 'r1.hello-1.1.0.akp',
-     'r1.netcat-1.0.0.akp', 'r1.rust-hello-1.0.0.akp']
+     'r1.netcat-1.0.0.akp', 'r1.rust-hello-1.0.0.akp', 'r1.libaegis-1.0.0.akp']
 ):
     data = open(f'kernel-x86_64/blob/pkg-fixture/{name}', 'rb').read()
     assert len(data) <= 12 * BS, f'{name} exceeds the direct-block ceiling'

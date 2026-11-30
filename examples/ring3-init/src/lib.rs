@@ -16,6 +16,21 @@
 //! shared page read-only in both tables — a fresh mmap after it is
 //! parent-private RW). Counters ride r12 (A) / r13 (B).
 //!
+//! E1-2 (the service supervisor): the data page's first byte is the
+//! MODE. Mode 0 (the base lanes' INIT_DATA) runs the original
+//! two-children proof unchanged. Mode 1 is the SUPERVISOR: PID 1
+//! runs the service ("/bin/sh") THREE times — fork, execve, blocking
+//! wait4 reap, FORK AGAIN (the restart policy, the shape every
+//! service manager from SysV init to systemd lives on) — asserting
+//! each run's wstatus == 0 before respawning, then exits clean.
+//! The restart is the slice's whole point: an init that launches a
+//! service once is a launcher; one that reaps AND respawns on the
+//! SAME pid-1 budget (one wstatus target mmap'd once, reused across
+//! runs — the page stays parent-private because respawn forks do
+//! demote it, so each reap's fork re-mmaps; the CoW rule, honored
+//! per cycle) is a supervisor. Exit 0 = three supervised runs, each
+//! verified; the 90..99 exits name the failing step as always.
+//!
 //! Every step checks the kernel's answer; the failure exits name
 //! their step (90..95) so a red boot says where. Only a fully
 //! drained loop with exactly one child of each exits 0.
@@ -32,6 +47,13 @@ global_asm!(
     .section .text.ring3,"ax"
     .globl _ring3_start
 _ring3_start:
+    /* E1-2: the data page's first byte selects the mode. The blob's
+       image lives at 0x400000 and the data page at 0x403000 (the
+       flat-blob contract) — one byte, zero ambiguity. */
+    movzx eax, byte ptr [0x00403000]
+    cmp eax, 1
+    je 60f                         /* mode 1: the service supervisor */
+    /* mode 0: the original Phase-7 proof, unchanged */
     mov eax, 57                       /* fork() — nr 57: child A */
     syscall
     test rax, rax
@@ -227,6 +249,110 @@ _ring3_start:
 99: mov eax, 231
     mov edi, 99                       /* the shell-wait wstatus mmap
                                           failed */
+    syscall
+
+    /* ── E1-2 mode 1: the service supervisor ──
+       PID 1 runs "/bin/sh" THREE times. Each cycle: fork; the child
+       execve's (never returns); the parent mmaps a FRESH wstatus
+       target (the CoW rule: THIS fork demoted any earlier private
+       page to read-only in both tables), then BLOCKING wait4(-1)
+       reaps the run and ECHILD drains the cycle. wstatus 0 verified
+       each time; three verified runs then exit_group(0). The
+       restart IS the slice: reap-and-respawn on one budget. The
+       mode-1 failure exits are 80/81/82 (their own labels — the
+       90s belong to mode 0 and sit ABOVE this block, unreachable
+       by a forward reference from here). */
+60: xor r13d, r13d                 /* the run counter (0..2) */
+    /* the shared wstatus target, mmap'd per cycle below */
+61: /* ── cycle: fork the service ── */
+    mov eax, 57                       /* fork() — nr 57 */
+    syscall
+    test rax, rax
+    js 80f                            /* the fork refused */
+    jz 70f                            /* rax == 0: the exec child */
+    mov r15, rax                      /* the service's pid */
+    /* the wstatus target: a fresh mmap AFTER the fork (parent-
+       private RW — the CoW rule, every cycle) */
+    mov eax, 9                        /* mmap(0, 4096, RW, 0x22) */
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 0x22
+    syscall
+    cmp rax, 0x1000
+    jl 81f                            /* the wstatus mmap failed */
+    mov r14, rax
+62: mov eax, 61                       /* wait4(-1, ws, 0, 0) — blocks
+                                          while the service runs */
+    mov rdi, -1
+    mov rsi, r14
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    cmp rax, -10                      /* ECHILD: this cycle drained */
+    je 63f
+    cmp rax, 3
+    jl 82f                            /* an errno that is not ECHILD */
+    jmp 62b                           /* reap until ECHILD (the drain
+                                          discipline — one service,
+                                          but the loop does not
+                                          assume it) */
+63: cmp dword ptr [r14], 0            /* the run's wstatus: 0 = the
+                                          script ran or the console
+                                          was idle — both clean */
+    jne 71f                           /* nonzero: the mode-1 namer */
+    inc r13d                          /* one more VERIFIED run */
+    cmp r13d, 3
+    jl 61b                            /* the restart policy: fork the
+                                          service AGAIN — the whole
+                                          point of a supervisor */
+    mov eax, 231                      /* exit_group(0): three runs,
+                                          each reaped and verified */
+    xor edi, edi
+    syscall
+
+71: /* mode 1's wstatus namer: exit 200 + (wstatus >> 8) — the 2xx
+       range cannot collide with mode 0's 1xx namer, so a red boot
+       names the MODE and the wstatus in one number. */
+    mov ecx, dword ptr [r14]
+    shr ecx, 8
+    add ecx, 200
+    mov eax, 231
+    mov edi, ecx
+    syscall
+
+70: /* the exec child: build "/bin/sh" + argv in the data page, then
+       execve. The arm reads the strings BEFORE the point of no
+       return (the old image's pages). */
+    movabs rax, 0x0068732f6e69622f    /* "/bin/sh\0" */
+    mov qword ptr [0x00403000], rax
+    mov dword ptr [0x00403008], 0x00006873 /* "sh\0\0" — argv[0] */
+    mov qword ptr [0x00403010], 0x00403008 /* argv[0] -> "sh" */
+    mov qword ptr [0x00403018], 0          /* argv[1] = NULL */
+    mov eax, 59                       /* execve(path, argv, NULL) */
+    mov rdi, 0x00403000
+    mov rsi, 0x00403010
+    xor edx, edx
+    syscall                           /* never returns on success */
+    /* execve refused — die NAMING the errno: 40 + |errno| */
+    mov rdi, 40
+    sub rdi, rax
+    mov eax, 231
+    syscall
+
+    /* ── mode 1's own failure exits (80..82 — see the block comment
+       above: the 90s are mode 0's and sit above this text) ── */
+80: mov eax, 231
+    mov edi, 80                       /* mode 1: the service fork
+                                          refused */
+    syscall
+81: mov eax, 231
+    mov edi, 81                       /* mode 1: the wstatus mmap
+                                          failed */
+    syscall
+82: mov eax, 231
+    mov edi, 82                       /* mode 1: the wait4 answered an
+                                          errno that is not ECHILD */
     syscall
 "#,
 );

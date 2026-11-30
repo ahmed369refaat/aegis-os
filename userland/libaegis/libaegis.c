@@ -195,3 +195,57 @@ void free(void *p)
     *(blk_hdr **)((u8 *)b + sizeof(blk_hdr)) = free_head;
     free_head = b;
 }
+
+/* ── E1-3: the process family — thin trampolines over the internal
+ * ABI's arms. No policy, no allocation, no errno translation: the
+ * kernel's -errno IS the return value (the identities the callers
+ * already switch on). ── */
+
+i64 fork(void)
+{
+    return sys6(SYS_FORK, 0, 0, 0, 0, 0);
+}
+
+i64 execve(const char *path, char *const argv[], char *const envp[])
+{
+    /* envp is accepted but unused: this kernel's exec arm takes no
+     * environment (the spawned-domain contract) — NULL keeps the
+     * shape honest for callers that pass one. */
+    (void)envp;
+    return sys6(SYS_EXEC, (i64)path, (i64)argv, 0, 0, 0);
+}
+
+i64 wait4(i64 pid, i32 *wstatus, i64 options)
+{
+    return sys6(SYS_WAIT, pid, (i64)wstatus, options, 0, 0);
+}
+
+/* no getpid(): the internal ABI has no pid arm (Linux nr 39 is
+ * unmapped — ABI-VERSION's table). A wrapper that lied about it
+ * would be worse than none; the shell identifies children by the
+ * fork/wait4 answers, which is all it needs. */
+
+i64 read(int fd, void *buf, size_t n)
+{
+    return sys6(SYS_READ, fd, (i64)buf, (i64)n, 0, 0);
+}
+
+ssize_t readline(char *buf, size_t n)
+{
+    if (!buf || n == 0)
+        return 0;
+    size_t got = 0;
+    while (got + 1 < n) {
+        char c;
+        i64 r = sys6(SYS_READ, 0, (i64)&c, 1, 0, 0);
+        if (r < 0)
+            return (ssize_t)r;  /* the kernel's own errno */
+        if (r == 0)
+            break;              /* EOF: the line ends without '\n' */
+        buf[got++] = c;
+        if (c == '\n')
+            break;              /* the line delimiter (kept) */
+    }
+    buf[got] = 0;
+    return (ssize_t)got;
+}

@@ -1889,6 +1889,13 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         /// 512 B, `ld -n`-packed segments: small enough to ride the
         /// ramfs's INLINE window, so it costs no large-file spill slot.
         static RUSTHELLO_ELF: &[u8] = include_bytes!("../blob/rust-hello.elf");
+        /// E1-4's fifth package: the libc subset — the first DELIVERED
+        /// RUNTIME. The payload is the SAME stripped acceptance ELF the
+        /// E1-1 step runs (the proof program with the fork/wait4/
+        /// readline wrappers), so the byte-exact check below and the
+        /// ring-3 step are two witnesses of one image: what the repo
+        /// installs is exactly what already ran.
+        static LIBAEGIS_ELF: &[u8] = include_bytes!("../blob/libaegis-test.elf");
 
         // (a) the exec policy for the PM image's identity.
         let declared = k
@@ -2154,6 +2161,13 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
                 "/r1/r1.rust-hello-1.0.0.akp",
                 0o644,
                 crate::pkgsrc::file(crate::pkgsrc::IDX_RUSTHELLO).unwrap_or(&[]),
+            )
+            && probe_put(
+                &mut k,
+                PKG_PROBE,
+                "/r1/r1.libaegis-1.0.0.akp",
+                0o644,
+                crate::pkgsrc::file(crate::pkgsrc::IDX_LIBAEGIS).unwrap_or(&[]),
             )
             && probe_put(
                 &mut k,
@@ -2853,6 +2867,89 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
                 line(
                     &mut out,
                     &["[PKG] ERROR: the manager faulted (rust-hello install) — LOUD"],
+                );
+            }
+        }
+        pool.free_all_owned(&mut k.frames, PKG_DOM);
+        let _ = k.destroy_domain(PKG_DOM);
+
+        // ── round 6 (E1-4): install r1/libaegis@1.0.0 (selector 5)
+        //      — the DELIVERED RUNTIME: the fifth package through the
+        //      one signed repo, and the first whose payload is not a
+        //      program but the LAYER programs build on (the libc
+        //      subset). The payload is the SAME stripped acceptance
+        //      ELF the E1-1 step ran at ring 3 — the byte-exact check
+        //      below is the repo's side of that two-sided witness.
+        //      The verification is the same three-sided shape:
+        //      byte-exact, a genuine image by the loader's own plan
+        //      gate, and the record written. ──
+        let (run_exit, mask_verified, high_water, live_mask) =
+            match pkg_round(&mut k, &mut pool, &mut out, PKG_DOM, pm_mask, 5) {
+                Some(r) => r,
+                None => {
+                    pool.free_all_owned(&mut k.frames, PKG_DOM);
+                    let _ = k.destroy_domain(PKG_DOM);
+                    hw::halt_forever();
+                }
+            };
+        match run_exit {
+            crate::sched::context::ExitKind::Exited(0) => {
+                let probed = verify_probe(&mut k).is_some();
+                let mut rec = [0u8; 4096];
+                let mut state = [0u8; 4096];
+                let (payload_ok, rec_n, state_n) = if probed {
+                    (
+                        probe_verify_file(&mut k, PKG_VERIFY, "/usr/bin/libaegis", LIBAEGIS_ELF)
+                            && aegis_os::elf::build_exec_plan(LIBAEGIS_ELF).is_ok(),
+                        probe_read(&mut k, PKG_VERIFY, "/pkg/db/r1.libaegis", &mut rec),
+                        probe_read(&mut k, PKG_VERIFY, "/pkg/db/state", &mut state),
+                    )
+                } else {
+                    (false, None, None)
+                };
+                let _ = k.destroy_domain(PKG_VERIFY);
+                let tree_ok = payload_ok && rec_n.unwrap_or(0) > 0 && state_n.unwrap_or(0) > 0;
+                if tree_ok {
+                    line(
+                        &mut out,
+                        &[
+                            "[PKG] install r1/libaegis@1.0.0: the DELIVERED RUNTIME resolved, Ed25519-verified, committed (exit 0)",
+                        ],
+                    );
+                    let mut binsz = [0u8; 20];
+                    line(
+                        &mut out,
+                        &[
+                            "[PKG] the delivered runtime: /usr/bin/libaegis == the stripped libaegis acceptance ELF (",
+                            strutil::dec(LIBAEGIS_ELF.len() as u64, &mut binsz),
+                            " B, byte-exact, exec-plan parses) — the repo delivers the libc layer itself",
+                        ],
+                    );
+                    round_common_markers(&mut out, mask_verified, high_water, live_mask);
+                } else {
+                    line(
+                        &mut out,
+                        &[
+                            "[PKG] ERROR: exit 0 but the installed libaegis is wrong (payload/record/state) — LOUD",
+                        ],
+                    );
+                }
+            }
+            crate::sched::context::ExitKind::Exited(code) => {
+                let mut cn = [0u8; 20];
+                line(
+                    &mut out,
+                    &[
+                        "[PKG] ERROR: libaegis install exit=",
+                        strutil::dec(code, &mut cn),
+                        " — LOUD",
+                    ],
+                );
+            }
+            _ => {
+                line(
+                    &mut out,
+                    &["[PKG] ERROR: the manager faulted (libaegis install) — LOUD"],
                 );
             }
         }
@@ -4852,6 +4949,98 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
                 &mut out,
                 &[
                     "[M3] init: ERROR: expected 1 clean exit (the wait4 loop consumed both children), saw ",
+                    strutil::dec(clean as u64, &mut b1),
+                    "; halting",
+                ],
+            );
+            hw::halt_forever();
+        }
+    }
+
+    // ── E1-2: the SERVICE SUPERVISOR — PID 1 runs the service ("/bin/sh")
+    //    THREE times: fork → execve → blocking wait4 reap → FORK AGAIN.
+    //    The reap-and-respawn cycle IS a supervisor (the shape every
+    //    service manager lives on); three VERIFIED runs (wstatus 0 each)
+    //    then a clean exit 0 prove the restart policy end to end. The
+    //    same blob, mode 1 (the data page's first byte): the E1-2 lane
+    //    boots with a FRESH domain id (the init step above consumed
+    //    id 1's identity), so the proof runs under the same service
+    //    profile and the same exec-policy declaration /bin/sh rides.
+    {
+        static INIT_SUPERVISOR_DATA: [u8; 1] = [1]; // mode 1: the supervisor
+        let sp = match mm::user::spawn_user_blob(
+            &mut k,
+            &mut pool,
+            2,
+            aegis_os::profile::service_profile(),
+            RING3_INIT,
+            &INIT_SUPERVISOR_DATA,
+        ) {
+            Ok(sp) => sp,
+            Err(_) => {
+                line(&mut out, &["[E1-2] supervisor: ERROR: spawn failed; halting"]);
+                hw::halt_forever();
+            }
+        };
+        // The supervisor speaks Linux numbers (fork 57 / execve 59 /
+        // wait4 61 / exit_group 231) — the same declaration PID 1's
+        // step makes; fork children inherit it (ADR-0003).
+        let _ = k.set_domain_abi(2, aegis_os::syscall::Abi::Linux);
+        let kernel_cr3 = hw::read_cr3();
+        sp.run.tables.activate();
+        crate::sched::context::begin(sp.run);
+        crate::sched::context::launch(&sp.ctx);
+        hw::write_cr3(kernel_cr3);
+        // The drain: the run slot or the completed mailbox, then the
+        // honest count — exactly ONE clean exit (the supervisor's own;
+        // the three service runs were reaped by its wait4 loops and
+        // never reach the mailbox).
+        let mut clean = 0usize;
+        let mut bad: Option<(u32, u64)> = None;
+        if let Some(run) = crate::sched::context::try_take() {
+            match run.exit {
+                crate::sched::context::ExitKind::Exited(0) => clean += 1,
+                crate::sched::context::ExitKind::Exited(c) => bad = Some((run.domain, c)),
+                _ => bad = Some((run.domain, u64::MAX)),
+            }
+            mm::user::destroy_user(&mut k, &mut pool, run.domain);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, run.domain);
+        }
+        while let Some((dom, exit)) = crate::sched::park::completed_drain() {
+            match exit {
+                crate::sched::context::ExitKind::Exited(0) => clean += 1,
+                crate::sched::context::ExitKind::Exited(c) => bad = bad.or(Some((dom, c))),
+                _ => bad = bad.or(Some((dom, u64::MAX))),
+            }
+            mm::user::destroy_user(&mut k, &mut pool, dom);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+        }
+        if let Some((dom, c)) = bad {
+            let mut b1 = [0u8; 20];
+            let mut b2 = [0u8; 20];
+            line(
+                &mut out,
+                &[
+                    "[E1-2] supervisor: ERROR: dom=",
+                    strutil::dec(u64::from(dom), &mut b1),
+                    " exit=",
+                    strutil::dec(c, &mut b2),
+                    "; halting",
+                ],
+            );
+            hw::halt_forever();
+        }
+        if clean == 1 {
+            line(
+                &mut out,
+                &["[E1-2] supervisor: PID 1 ran /bin/sh 3 times — fork, execve, wait4 reap, FORK AGAIN (the restart policy); 3/3 runs wstatus 0, exit 0 (E1-2)"],
+            );
+        } else {
+            let mut b1 = [0u8; 20];
+            line(
+                &mut out,
+                &[
+                    "[E1-2] supervisor: ERROR: expected 1 clean exit (the supervisor's own; the services were reaped in-loop), saw ",
                     strutil::dec(clean as u64, &mut b1),
                     "; halting",
                 ],

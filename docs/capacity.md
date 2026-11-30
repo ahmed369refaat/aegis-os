@@ -14,9 +14,9 @@ Measured by `tests/capacity_accounting.rs` (host `size_of`, printed with
 
 | Component | before | after | note |
 |---|---|---|---|
-| `Kernel<4096>` | 216.0 KiB | 455.2 KiB | the budget number |
+| `Kernel<4096>` | 216.0 KiB | 515.3 KiB | the budget number (E1-4: +10 KiB, the sixth spill slot; the pre-E1-4 doc row said 455.2 — stale, it predates the K23 pipe rings' EndpointTable growth) |
 | `Domain` | 2688 B | 3392 B | caps 32 × 24 B + fds 32 × 20 B, inline |
-| `Vfs` | 68.3 KiB | 140.5 KiB | 128 inodes × ~1.1 KiB (inline data) |
+| `Vfs` | 68.3 KiB | 200.5 KiB | 128 inodes × ~1.1 KiB (inline data) + 6 × 10 KiB spill slots (measured 195.1 KiB at 5 slots + the new one) |
 | `EndpointTable` | 2.8 KiB | 35.0 KiB | 32 endpoints, each with a 1 KiB pipe ring |
 | `Scheduler` | 264 B | 2056 B | 64 entities × 32 B |
 | `ProcTable` | 516 B | 1028 B | 64 metas |

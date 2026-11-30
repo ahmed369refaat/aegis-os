@@ -37,6 +37,14 @@
 //!                         512 B, `ld -n`-packed segments): the THIRD
 //!                         citizen type — a Rust image, not gcc — through
 //!                         the same signed path
+//!   `r1.libaegis-1.0.0.akp` the signed package (AKP1): `r1/libaegis`
+//!                         1.0.0, one file — `/usr/bin/libaegis` = the
+//!                         REAL stripped acceptance ELF (`blob/libaegis-
+//!                         test.elf`, ~9 KiB — the libc subset's own
+//!                         ring-3 proof program, E1-4): the first
+//!                         DELIVERED-RUNTIME package — everything before
+//!                         it was a program, this one is the layer
+//!                         programs build on
 //!
 //! K23: the package files are VERSION-QUALIFIED (the repo's layout
 //! change that lets one directory serve both versions) — the install
@@ -82,6 +90,10 @@ const NETCAT_PATH: &[u8] = b"/usr/bin/netcat";
 /// through the signed repo (gcc, gcc, rustc).
 const RUSTHELLO_NAME: &[u8] = b"r1/rust-hello";
 const RUSTHELLO_PATH: &[u8] = b"/usr/bin/rust-hello";
+/// E1-4's fifth package: the libc subset — the first DELIVERED RUNTIME
+/// (the layer the shell and the services build on, not a program).
+const LIBAEGIS_NAME: &[u8] = b"r1/libaegis";
+const LIBAEGIS_PATH: &[u8] = b"/usr/bin/libaegis";
 /// v1.0.0's payload — the K22 install lane's byte-exact target.
 const PAYLOAD_V10: &[u8] = b"hello world\n";
 /// v1.1.0's payload — the REAL stripped gcc userland ELF (read from
@@ -107,6 +119,7 @@ fn main() {
     let payload_v11 = read_payload("kernel-x86_64/blob/userland-hello.elf");
     let payload_netcat = read_payload("kernel-x86_64/blob/netcatd.bin");
     let payload_rusthello = read_payload("kernel-x86_64/blob/rust-hello.elf");
+    let payload_libaegis = read_payload("kernel-x86_64/blob/libaegis-test.elf");
 
     // Three packages: r1/hello 1.0.0 (the small string) and 1.1.0 (the
     // REAL gcc ELF — same path, different payload bytes and sizes), plus
@@ -158,6 +171,18 @@ fn main() {
     let mut pkgrh: PkgBuf = [0u8; 512 * 1024];
     let pkgrh_len = build_package(&mrh, &[&payload_rusthello], &REPO_SEED, &mut pkgrh)
         .expect("package rust-hello");
+    let mut mla =
+        Manifest::new(LIBAEGIS_NAME, SemVer::release(1, 0, 0)).expect("manifest libaegis");
+    mla.push_file(FileEntry {
+        path: Path::from_bytes(LIBAEGIS_PATH).expect("libaegis path"),
+        perm: 0o755,
+        size: payload_libaegis.len() as u64,
+        sha256: sha256::digest(&payload_libaegis),
+    })
+    .expect("file entry libaegis");
+    let mut pkgla: PkgBuf = [0u8; 512 * 1024];
+    let pkgla_len = build_package(&mla, &[&payload_libaegis], &REPO_SEED, &mut pkgla)
+        .expect("package libaegis");
 
     // The signed index (repo key signs, root countersigns) — ALL FOUR
     // packages are entries; the solver's universe reads one candidate
@@ -186,6 +211,12 @@ fn main() {
             mrh,
             sha256::digest(&pkgrh[..pkgrh_len]),
             pkgrh_len as u64,
+        ),
+        (
+            LIBAEGIS_NAME,
+            mla,
+            sha256::digest(&pkgla[..pkgla_len]),
+            pkgla_len as u64,
         ),
     ];
     let mut index = [0u8; 96 * 1024];
@@ -225,7 +256,7 @@ fn main() {
     let mut trust = [0u8; 4 + 2 + 1 + 8 * 32];
     let trust_len = anchors.serialize(&mut trust).expect("anchors");
 
-    let files: [(&str, &[u8]); 7] = [
+    let files: [(&str, &[u8]); 8] = [
         ("trust", &trust[..trust_len]),
         ("r1.repo", &cfg[..cfg_len]),
         ("index.aki", &index[..index_len]),
@@ -233,6 +264,7 @@ fn main() {
         ("r1.hello-1.1.0.akp", &pkg11[..pkg11_len]),
         ("r1.netcat-1.0.0.akp", &pkgnc[..pkgnc_len]),
         ("r1.rust-hello-1.0.0.akp", &pkgrh[..pkgrh_len]),
+        ("r1.libaegis-1.0.0.akp", &pkgla[..pkgla_len]),
     ];
     for (name, bytes) in files {
         assert!(

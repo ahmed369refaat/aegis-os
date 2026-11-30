@@ -88,5 +88,51 @@ void _start(void)
     puts("[LIBC] fmt: putu32(48879)="); putu32(48879); puts("\n");
     puts("[LIBC] fmt: put_hex(0xdeadbeefcafe)="); put_hex(0xdeadbeefcafeULL); puts("\n");
     puts("[LIBC] stdout: WRITE(1) live\n");
+
+    /* ── 6. E1-3: the process family — fork + wait4 round-trip, the
+     *      wrapper layer the shell consumes. The child exits 5; the
+     *      parent's BLOCKING wait4 reaps it and checks the wstatus
+     *      (5<<8). The child prints its own marker first so the lane
+     *      sees BOTH roles ran. Then a second wait4 must answer
+     *      -ECHILD (no child left) — the drain discipline, through
+     *      the wrapper. */
+    i64 fr = fork();
+    if (fr < 0)
+        exit(60);              /* the fork wrapper failed */
+    if (fr == 0) {
+        /* the child: the marker, then exit(5) — never returns */
+        puts("[LIBC] fork: the child ran (wrapper path)\n");
+        exit(5);
+    }
+    i32 ws = -1;
+    i64 got = wait4(-1, &ws, 0);
+    if (got < 0)
+        exit(61);              /* the wait4 wrapper failed */
+    if (ws != (5 << 8))
+        exit(62);              /* wrong wstatus: the exit code or the encoding */
+    i64 again = wait4(-1, &ws, 0);
+    if (again != -10)          /* -ECHILD: the drain through the wrapper */
+        exit(63);
+    puts("[LIBC] fork/wait4: child reaped (wstatus 5<<8), ECHILD drained — the wrappers live\n");
+
+    /* ── 7. E1-3: readline's EOF shape — fd 0 on the acceptance
+     *      domain is the console; the spawn contract leaves it with
+     *      no pending input, so the READ answers 0 (EOF) and
+     *      readline returns an EMPTY line. The delimiter and
+     *      buffer-bound paths need a live console session (the
+     *      shell's lane exercises them); the EOF identity is the
+     *      part THIS lane can prove. */
+    char line[16];
+    ssize_t ln = readline(line, sizeof(line));
+    if (ln < 0)
+        exit(64);              /* the read wrapper failed */
+    /* The EOF shape (empty line) is the base lane's case; a lane
+     * whose console carries pending input answers a LIVE line —
+     * both prove the wrapper (negative = the hard failure). */
+    if (ln == 0)
+        puts("[LIBC] readline: EOF answers the empty line (0, NUL-terminated)\n");
+    else
+        puts("[LIBC] readline: a live console line, NUL-terminated (the delimiter path)\n");
+
     exit(0);
 }

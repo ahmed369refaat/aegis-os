@@ -2,11 +2,12 @@
 //! to execve("/bin/pkg", …) — the package manager image the kernel
 //! carries in its second 2 MiB leaf.
 //!
-//! K23/P1-2: ONE blob now drives the whole lifecycle. The kernel
+//! K23/P1-2/E1-4: ONE blob now drives the whole lifecycle. The kernel
 //! writes a COMMAND SELECTOR into byte 0 of this blob's data page
 //! before launch (0 = install hello, 1 = upgrade, 2 = remove,
 //! 3 = install netcat — P1-2's REAL third-party binary round,
-//! 4 = install rust-hello — the RUSTC citizen round); the blob reads
+//! 4 = install rust-hello — the RUSTC citizen round,
+//! 5 = install libaegis — E1-4's DELIVERED-RUNTIME round); the blob reads
 //! it first thing, builds the strings and the matching argv table in
 //! the same page, and execve's with that table. The K22 shape (a
 //! separate blob per command) would have needed five more embedded
@@ -130,6 +131,18 @@ _ring3_start:
     mov qword ptr [0x00403108], 0x00403020
     mov qword ptr [0x00403110], 0x00403068
     mov qword ptr [0x00403118], 0
+    /* E1-4's sixth round: "r1/libaegis@1.0.0" at +0x140 (above the
+     * grown six-table block, clear of everything), and its argv
+     * table at sel*0x20 = +0xA0 -> +0x120 (the last table slot). */
+    movabs rax, 0x656162696c2f3172    /* "r1/libae" */
+    mov qword ptr [0x00403140], rax
+    movabs rax, 0x2e302e3140736967    /* "gis@1.0." */
+    mov qword ptr [0x00403148], rax
+    mov word ptr [0x00403150], 0x0030    /* "0\0" */
+    mov qword ptr [0x00403120], 0x00403010
+    mov qword ptr [0x00403128], 0x00403020
+    mov qword ptr [0x00403130], 0x00403140
+    mov qword ptr [0x00403138], 0
     /* rcx = the selected table (base + sel*0x20, computed above). */
     add rcx, 0x00403080
     /* execve(path, argv, envp=NULL) — INTERNAL nr 19. */

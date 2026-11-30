@@ -42,15 +42,22 @@ pub const FILE_DATA_MAX: usize = 1024;
 /// P1-2: the window is 10 KiB (the largest file the signed repo
 /// carries — the 8,748-B netcat package — plus margin; the ext2
 /// reader's 12-KiB direct-block ceiling bounds the REPO files, this
-/// window bounds what the ramfs holds) and the slot count is 5: the
-/// repo's two REAL-binary .akp files, the netcat transaction's
-/// staged payload and the manager's journal are all live at once at
-/// the commit peak (4 slots), with one spare. This sizing is also
+/// window bounds what the ramfs holds) and the slot count is 6: the
+/// repo's three REAL-binary .akp files (netcat, rust-hello's 692-B
+/// package is inline — only the .akp files that CROSS the 1-KiB
+/// window take slots: hello 1.1.0, netcat, libaegis, and the journal
+/// at the commit peak = 4), the staged payload and the manager's
+/// journal are all live at once (5 slots), with one spare.
+/// E1-4's fifth package (the 9,240-B libaegis .akp) is what made 5
+/// slots the lie: the remove round's journal landed as the SIXTH
+/// large file and the honest `NoSpace` fired mid-transaction — the
+/// failure mode this table exists to avoid. This sizing is also
 /// what keeps `Kernel<4096>` inside its 512-KiB boot-stack budget
 /// (the capacity accounting test pins that line — the first cut's
-/// 6×12 KiB crossed it and the test said so, loudly).
+/// 6×12 KiB crossed it and the test said so, loudly; at 6×10 KiB the
+/// measured state is ~465 KiB, still ~47 KiB under the budget).
 pub const LARGE_FILE_MAX: usize = 10 * 1024;
-pub const LARGE_FILE_SLOTS: usize = 5;
+pub const LARGE_FILE_SLOTS: usize = 6;
 /// `Inode.spill` value for "data is inline".
 const NO_SPILL: u8 = 0xFF;
 /// K20 (P0-1): 28 -> 64 bytes per path component — real file names

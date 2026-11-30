@@ -84,4 +84,25 @@ ssize_t putu32(u32 v);
 ssize_t put_hex(u64 v);
 void   exit(int code) __attribute__((noreturn));
 
+/* ── E1-3: the process family — the shell's own surface ──
+ *
+ * fork/execve/wait4 over the internal ABI's arm numbers, with the
+ * SAME errno identities the kernel answers (-errno as i64). The
+ * wrappers add no policy: they are thin, honest trampolines so the
+ * shell and the services stop hand-rolling this asm. argv/envp are
+ * NUL-terminated pointer arrays ending in NULL, built by the caller
+ * in ITS OWN data pages (the exec arm reads them before the point
+ * of no return).
+ */
+i64   fork(void);
+i64   execve(const char *path, char *const argv[], char *const envp[]);
+i64   wait4(i64 pid, i32 *wstatus, i64 options);
+i64   read(int fd, void *buf, size_t n);
+
+/* readline: one line from fd 0 into buf (max n-1 bytes + NUL).
+ * Returns the length (>= 0), or the negative errno. Blocks in the
+ * READ arm exactly as the shell does; a line ends at '\n' (kept)
+ * or EOF/buffer-full (no '\n'). Never scans past n. */
+ssize_t readline(char *buf, size_t n);
+
 #endif /* LIBAEGIS_H */

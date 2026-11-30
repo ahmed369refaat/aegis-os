@@ -1119,7 +1119,15 @@ if [ "$MODE" = "verify" ]; then
   grep -qF "[LIBC] fmt: putu32(48879)=48879" "$LOG" || { echo "VERIFY FAIL: libaegis decimal formatter marker missing"; ok=0; }
   grep -qF "[LIBC] fmt: put_hex(0xdeadbeefcafe)=deadbeefcafe" "$LOG" || { echo "VERIFY FAIL: libaegis hex formatter marker missing"; ok=0; }
   grep -qF "[LIBC] libaegis: exit 0" "$LOG" || { echo "VERIFY FAIL: libaegis verdict marker missing"; ok=0; }
+  # E1-3: the process-family wrappers — fork/wait4 round-trip + the
+  # readline EOF shape, through the libc layer.
+  grep -qF "[LIBC] fork/wait4: child reaped (wstatus 5<<8), ECHILD drained — the wrappers live" "$LOG" || { echo "VERIFY FAIL: libaegis fork/wait4 wrapper marker missing"; ok=0; }
+  grep -qF "[LIBC] fork: the child ran (wrapper path)" "$LOG" || { echo "VERIFY FAIL: libaegis fork child marker missing"; ok=0; }
+  grep -qF "[LIBC] readline:" "$LOG" || { echo "VERIFY FAIL: libaegis readline marker missing"; ok=0; }
   grep -qF "[M3] init: PID 1's wait4 loop drained" "$LOG" || { echo "VERIFY FAIL: init wait4-loop marker missing (Phase 7)"; ok=0; }
+  # E1-2: the service supervisor — the restart policy live (fork,
+  # execve, wait4 reap, FORK AGAIN, 3 verified runs).
+  grep -qF "[E1-2] supervisor: PID 1 ran /bin/sh 3 times" "$LOG" || { echo "VERIFY FAIL: E1-2 supervisor restart-policy marker missing"; ok=0; }
   # Slice 4: the exec'd image's OWN serial marker — printed by the
   # ELF's code through the SURVIVING fd-1 console alias (fds cross
   # exec by design, ADR-0022 D4), parsed by the loader, mapped at its
@@ -1142,6 +1150,10 @@ if [ "$MODE" = "verify" ]; then
   # P1-2's fifth round: the RUSTC citizen — the third compiler path.
   grep -qF "[PKG] install r1/rust-hello@1.0.0: the RUSTC citizen resolved" "$LOG" || { echo "VERIFY FAIL: P1-2 rust-hello install marker missing"; ok=0; }
   grep -qF "[PKG] the third citizen: /usr/bin/rust-hello == the rustc-built ELF" "$LOG" || { echo "VERIFY FAIL: P1-2 rust-hello citizen marker missing"; ok=0; }
+  # E1-4's sixth round: the DELIVERED RUNTIME — the libc layer
+  # itself through the signed path.
+  grep -qF "[PKG] install r1/libaegis@1.0.0: the DELIVERED RUNTIME resolved" "$LOG" || { echo "VERIFY FAIL: E1-4 libaegis install marker missing"; ok=0; }
+  grep -qF "[PKG] the delivered runtime: /usr/bin/libaegis == the stripped libaegis acceptance ELF" "$LOG" || { echo "VERIFY FAIL: E1-4 libaegis runtime marker missing"; ok=0; }
   grep -qF "[PKG] live mask after exec == package_manager_profile" "$LOG" || { echo "VERIFY FAIL: K22 pkg live-mask marker missing"; ok=0; }
   grep -qF "[PKG] stack high-water: " "$LOG" || { echo "VERIFY FAIL: K22 pkg stack high-water marker missing"; ok=0; }
   grep -qF "[PKG] ERROR" "$LOG" && { echo "VERIFY FAIL: K22 pkg lane reported an ERROR"; ok=0; }

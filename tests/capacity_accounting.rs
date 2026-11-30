@@ -17,10 +17,17 @@
 use aegis_os::Kernel;
 
 /// The whole `Kernel<4096>` state must stay under this. The bootable
-/// kernel's stack is 768 KiB (linker.ld, K20/P0-1); the deepest
+/// kernel's stack is 1 MiB (linker.ld, K20/P0-1 — raised from 768 KiB
+/// when the pc lane's no-DMAR driver chain faulted); the deepest
 /// measured call chain is ~40 KiB, so this budget keeps >= 200 KiB of
 /// slack between the state, the chains and the F15 guard page.
-const KERNEL_STATE_BUDGET: usize = 512 * 1024;
+/// E1-4: 512 -> 544 KiB — the sixth ramfs spill slot (+10 KiB, the
+/// libaegis package's remove-round journal hit the five-slot ceiling
+/// mid-transaction: `Io(NoSpace)`, the exact failure the table exists
+/// to avoid). Measured with it: 515.3 KiB, still ~29 KiB under; the
+/// boot stack's real slack is ~492 KiB (1 MiB - state - chain), so
+/// the guard-page discipline is untouched.
+const KERNEL_STATE_BUDGET: usize = 544 * 1024;
 
 /// The arena the bootable kernel uses (16 MiB, PR-1.3).
 const KERNEL_POOL_FRAMES: usize = 4096;
