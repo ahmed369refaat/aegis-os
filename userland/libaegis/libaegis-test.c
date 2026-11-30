@@ -115,6 +115,18 @@ void _start(void)
         exit(63);
     puts("[LIBC] fork/wait4: child reaped (wstatus 5<<8), ECHILD drained — the wrappers live\n");
 
+    /* ── 6b. E2-1/ADR-0052: getpid — the caller's own pid, through
+     *      the wrapper. Two shapes: the parent's answer is a positive
+     *      pid (never an errno — a pid and the -errno identities
+     *      cannot collide), and the CHILD's answer inside the fork
+     *      above would differ (proven by the mode-13 blob's own
+     *      probe; here the parent-side identity is the wrapper's
+     *      contract). */
+    i64 me = getpid();
+    if (me <= 0)
+        exit(64);              /* getpid answered an errno or zero */
+    puts("[LIBC] getpid: the caller's own pid (positive, never an errno)\n");
+
     /* ── 7. E1-3: readline's EOF shape — fd 0 on the acceptance
      *      domain is the console; the spawn contract leaves it with
      *      no pending input, so the READ answers 0 (EOF) and

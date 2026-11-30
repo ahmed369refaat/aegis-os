@@ -1830,7 +1830,10 @@ pub mod prelude {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{parser_profile, service_profile};
+    use crate::profile::{
+        app_profile, driver_profile, net_client_profile, netd_profile, package_manager_profile,
+        parser_profile, pkg_caller_profile, plugin_profile, service_profile, tcpip_profile,
+    };
 
     #[test]
     fn domain_lifecycle_and_lookup_errors() {
@@ -2809,6 +2812,74 @@ mod tests {
             ),
             Err(SysError::Masked(crate::syscall::SYS_STAT))
         ));
+    }
+
+    /// E2-1/ADR-0052: getpid() — the caller's own pid. The domain id
+    /// IS the pid (alloc_pid and Domain::spawned/forked take the same
+    /// value; the supervisor insert binds them at spawn); the answer
+    /// is identity, not authority. Proven on three shapes: a
+    /// supervisor-created domain, a fork child (its pid DIFFERS from
+    /// the parent's — the fork counter moved), and the mask gate
+    /// (a hand-built profile without the arm is Masked; every SHIPPED
+    /// profile keeps the arm through the Tighten tier — the degraded
+    /// surfaces all carry it).
+    #[test]
+    fn getpid_answers_the_callers_own_pid() {
+        use crate::sys::{SysError, SysRequest, SysValue};
+        let mut k = Kernel::new();
+        k.create_domain_with(1, service_profile(), 0, 0, 0).unwrap();
+        // The supervisor-created domain: pid == the domain id.
+        assert_eq!(k.syscall(1, SysRequest::GetPid), Ok(SysValue::Pid(1)));
+        // The fork child: a DIFFERENT pid (monotonic counter, never a
+        // copy of the parent's — the wait4 answers depend on it).
+        match k.fork_process(1) {
+            Ok(child) => {
+                let parent_pid = k.syscall(1, SysRequest::GetPid);
+                let child_pid = k.syscall(child, SysRequest::GetPid);
+                assert_eq!(parent_pid, Ok(SysValue::Pid(1)));
+                assert_eq!(child_pid, Ok(SysValue::Pid(child)));
+                assert_ne!(child, 1, "the fork pid must differ from the parent's");
+            }
+            Err(e) => panic!("fork failed: {:?}", e),
+        }
+        // The mask gate: a profile without SYS_GETPID refuses before
+        // the executor (the arm is in every SHIPPED profile's mask —
+        // this hand-built one proves the gate still owns the number).
+        let mut bare = service_profile();
+        bare.syscalls = crate::syscall::SyscallMask::from_bits(1u64 << crate::syscall::SYS_EXIT);
+        k.create_domain_with(9, bare, 0, 0, 0).unwrap();
+        assert!(matches!(
+            k.syscall(9, SysRequest::GetPid),
+            Err(SysError::Masked(crate::syscall::SYS_GETPID))
+        ));
+        // Every shipped profile keeps the arm through the Tighten
+        // tier: identity survives degradation (the degraded surfaces
+        // are what the monitor narrows to).
+        for (name, p) in [
+            ("service", service_profile()),
+            ("parser", parser_profile()),
+            ("driver", driver_profile()),
+            ("plugin", plugin_profile()),
+            ("netd", netd_profile()),
+            ("tcpip", tcpip_profile()),
+            ("net-client", net_client_profile()),
+            ("pkg", package_manager_profile()),
+            ("pkg-caller", pkg_caller_profile()),
+            ("app", app_profile()),
+        ] {
+            assert!(
+                p.degraded_syscalls
+                    .is_allowed(crate::syscall::SYS_GETPID)
+                    .unwrap_or(false),
+                "{name}: the degraded tier dropped getpid"
+            );
+            assert!(
+                p.syscalls
+                    .is_allowed(crate::syscall::SYS_GETPID)
+                    .unwrap_or(false),
+                "{name}: the full mask dropped getpid"
+            );
+        }
     }
 
     /// K21: rename(from, to) — the atomic re-parent (the package

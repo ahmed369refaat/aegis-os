@@ -92,11 +92,7 @@ impl ModInfo {
     /// RAM bounds (e.g. below the frame pool, above 1 MiB).
     #[must_use]
     pub fn inside(&self, lo: u64, hi: u64) -> bool {
-        self.start >= lo
-            && self
-                .end
-                .checked_add(1)
-                .is_some_and(|e| e <= hi)
+        self.start >= lo && self.end.checked_add(1).is_some_and(|e| e <= hi)
     }
 }
 
@@ -106,7 +102,13 @@ impl ModInfo {
 /// words fail the geometry checks — same refusal discipline as
 /// `MemInfo::contains`.
 #[must_use]
-pub fn parse_mod(flags: u32, mods_count: u32, _mods_addr: u64, idx: usize, words: [u32; 4]) -> Option<ModInfo> {
+pub fn parse_mod(
+    flags: u32,
+    mods_count: u32,
+    _mods_addr: u64,
+    idx: usize,
+    words: [u32; 4],
+) -> Option<ModInfo> {
     if flags & FLAG_MODS == 0 {
         return None;
     }
@@ -210,7 +212,10 @@ mod tests {
         let f = FLAG_MODS;
         assert!(parse_mod(f, 2, 0x10000, 0, [0x200000, 0x300000, 0, 0]).is_some());
         assert!(parse_mod(f, 2, 0x10000, 1, [0x300000, 0x400000, 0, 0]).is_some());
-        assert!(parse_mod(f, 2, 0x10000, 2, [0, 0, 0, 0]).is_none(), "out of range");
+        assert!(
+            parse_mod(f, 2, 0x10000, 2, [0, 0, 0, 0]).is_none(),
+            "out of range"
+        );
         // A huge count cannot panic the usize conversion.
         assert!(parse_mod(f, u32::MAX, 0x10000, 5, [0x200000, 0x300000, 0, 0]).is_some());
     }
@@ -243,10 +248,16 @@ mod tests {
         assert!(!m.inside(0x100000, 0x280000), "end above hi");
         // end = u64::MAX itself: end+1 overflows, checked_add yields
         // None, and the module is refused instead of wrapping inside.
-        let mw = ModInfo { start: 0x200000, end: u64::MAX };
+        let mw = ModInfo {
+            start: 0x200000,
+            end: u64::MAX,
+        };
         assert!(!mw.inside(0x100000, u64::MAX), "end+1 would wrap");
         // A normal end+1 == hi is still inside.
-        let m2 = ModInfo { start: 0x200000, end: 0x2FFFFF };
+        let m2 = ModInfo {
+            start: 0x200000,
+            end: 0x2FFFFF,
+        };
         assert!(m2.inside(0x100000, 0x300000), "end+1 == hi is inside");
     }
 

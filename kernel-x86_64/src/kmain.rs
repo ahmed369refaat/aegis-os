@@ -3288,8 +3288,7 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
                     }
                     while let Some((dom, exit)) = crate::sched::park::completed_drain() {
                         if dom == 40 {
-                            libc_ok =
-                                matches!(exit, crate::sched::context::ExitKind::Exited(0));
+                            libc_ok = matches!(exit, crate::sched::context::ExitKind::Exited(0));
                         }
                         mm::user::destroy_user(&mut k, &mut pool, dom);
                         let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
@@ -3307,7 +3306,10 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
                 }
             }
             Err(_) => {
-                line(&mut out, &["[LIBC] libaegis: ERROR: spawn refused; halting"]);
+                line(
+                    &mut out,
+                    &["[LIBC] libaegis: ERROR: spawn refused; halting"],
+                );
                 hw::halt_forever();
             }
         }
@@ -4619,10 +4621,12 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     //      independent cursor, then O_EXCL — K22: honored, the
     //      existing file answers -EEXIST — and O_APPEND must REFUSE
     //      -EINVAL — a bit we cannot honor is never silently
-    //      dropped); and the two whitelist probes — uname (63) must
-    //      answer -ENOSYS
-    //      (internal 63 is EXIT: a pass-through would exit a Linux
-    //      binary on uname) and getpid (39) likewise. fork (57)
+    //      dropped); and the two identity probes — uname (63) must
+    //      answer -ENOSYS (internal 63 is EXIT: a pass-through would
+    //      exit a Linux binary on uname), while getpid (39) — E2-1/
+    //      ADR-0052 — answers the caller's OWN pid: the parent reads
+    //      45 (its domain id), the fork child a different one (the
+    //      identity fork never copies). fork (57)
     //      under the Linux ABI; then wait4 (61) — slice 3: the
     //      WNOHANG probe (nothing ready -> 0), the BLOCKING wait
     //      (the syscall parks rip-2 — resume RE-EXECUTES it; the
@@ -4722,7 +4726,7 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         if clean == 1 {
             line(
                 &mut out,
-                &["[M3] linux-abi: v1 entry live — pipe rax/rdx split, EOF, fork + exit_group, mmap flags, open(2) O_* translated (O_EXCL honored: existing file -> EEXIST; O_APPEND refused), wait4(61) WNOHANG/block/reap (wstatus 7<<8, then ECHILD), execve(59) -> the compiled-in ELF64 image (bss-clean entry, wstatus 11<<8), uname(63) -> -ENOSYS, Phase-6 S1: mkdir(83)/unlink(87, rmdir-fold ENOTEMPTY)/chroot(161, the escaped path answers ENOENT inside the jail)"],
+                &["[M3] linux-abi: v1 entry live — pipe rax/rdx split, EOF, fork + exit_group, mmap flags, open(2) O_* translated (O_EXCL honored: existing file -> EEXIST; O_APPEND refused), wait4(61) WNOHANG/block/reap (wstatus 7<<8, then ECHILD), execve(59) -> the compiled-in ELF64 image (bss-clean entry, wstatus 11<<8), uname(63) -> -ENOSYS, getpid(39) -> 45 the caller's own pid (E2-1/ADR-0052: the fork child answers its own, never a copy), Phase-6 S1: mkdir(83)/unlink(87, rmdir-fold ENOTEMPTY)/chroot(161, the escaped path answers ENOENT inside the jail)"],
             );
         } else {
             line(
@@ -4978,7 +4982,10 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         ) {
             Ok(sp) => sp,
             Err(_) => {
-                line(&mut out, &["[E1-2] supervisor: ERROR: spawn failed; halting"]);
+                line(
+                    &mut out,
+                    &["[E1-2] supervisor: ERROR: spawn failed; halting"],
+                );
                 hw::halt_forever();
             }
         };
@@ -5441,11 +5448,11 @@ fn p2_1_sysstorm_step<const N: usize>(
     // SYS_WRITE rounds beside a syscall-heavy neighbour) and the
     // sysstorm domain (24 000 yields, own-state verification).
     const STORM_YIELDS: u64 = 24_000; // E0-1: MANY yields (each a dispatcher cycle) with a SHORT spin between — the dispatcher-onto-frame-parked sequence (yield → other domain runs → tick parks me mid-spin → that domain exits → dispatcher picks me up frame-parked) needs many cycles to fire
-    // The entry-window tick is a TIMING event — the tick must land
-    // inside the stub's ~2-instruction window mid-syscall — and a run
-    // whose phase never aligns gets ONE honest retry at 1/256: a
-    // different cadence, a different phase relationship, not a rigged
-    // one.
+                                      // The entry-window tick is a TIMING event — the tick must land
+                                      // inside the stub's ~2-instruction window mid-syscall — and a run
+                                      // whose phase never aligns gets ONE honest retry at 1/256: a
+                                      // different cadence, a different phase relationship, not a rigged
+                                      // one.
     const STORM_ROUNDS: u64 = 2;
     let mut rounds = 0u64;
     let mut storm_ok_all = true;

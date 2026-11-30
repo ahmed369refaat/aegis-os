@@ -97,14 +97,20 @@ pub(crate) fn build_trampoline(
     crate::memops::scrub_frame(tbl_pdpt);
     crate::memops::scrub_frame(tbl_pd);
     poke64(tbl_pml4, tbl_pdpt | 0x3);
-    poke64(tbl_pml4 + 273 * 8, crate::memops::read_u64(bsp_pml4_pa + 273 * 8));
-    poke64(tbl_pml4 + 511 * 8, crate::memops::read_u64(bsp_pml4_pa + 511 * 8));
+    poke64(
+        tbl_pml4 + 273 * 8,
+        crate::memops::read_u64(bsp_pml4_pa + 273 * 8),
+    );
+    poke64(
+        tbl_pml4 + 511 * 8,
+        crate::memops::read_u64(bsp_pml4_pa + 511 * 8),
+    );
     poke64(tbl_pdpt, tbl_pd | 0x3);
     poke64(tbl_pd, 0x83); // 0..2 MiB (the trampoline)
     poke64(tbl_pd + 8, 0x20_0083); // 2..4 MiB (kernel image low half)
     poke64(tbl_pd + 16, 0x40_0083); // 4..6 MiB (kernel image high half)
-    // (the GDTR record itself is written at the end of this fn,
-    //  pointing at the in-page GDT COPY — see below.)
+                                    // (the GDTR record itself is written at the end of this fn,
+                                    //  pointing at the in-page GDT COPY — see below.)
     poke64(TRAMPOLINE_PA + 0x110, tbl_pml4); // CR3 = the OWN tables
     poke64(TRAMPOLINE_PA + 0x120, rsp_va);
     poke64(TRAMPOLINE_PA + 0x130, entry_va);
@@ -233,7 +239,10 @@ fn send_icr(icr: u64) {
     if crate::arch::lapic::x2apic_active() {
         hw::wrmsr(0x800 + 0x30, icr);
     } else {
-        poke32(crate::arch::lapic::DEFAULT_MMIO_BASE + 0x310, (icr >> 32) as u32);
+        poke32(
+            crate::arch::lapic::DEFAULT_MMIO_BASE + 0x310,
+            (icr >> 32) as u32,
+        );
         poke32(crate::arch::lapic::DEFAULT_MMIO_BASE + 0x300, icr as u32);
     }
 }
@@ -322,7 +331,10 @@ pub(crate) fn smp_step(
     ap_stack_top_pa: u64,
 ) {
     let Some(m) = madt else {
-        line(out, &["[SMP] no MADT — single-CPU machine, nothing to bring up"]);
+        line(
+            out,
+            &["[SMP] no MADT — single-CPU machine, nothing to bring up"],
+        );
         return;
     };
     let mut b = [0u8; 20];
@@ -352,7 +364,15 @@ pub(crate) fn smp_step(
     let rsp_va = crate::mm::direct_map::pa_to_va(ap_stack_top_pa);
     let entry_va = aps_entry as *const () as usize as u64;
     if gdt_pa == 0
-        || !build_trampoline(gdt_pa, tbl_pml4, tbl_pdpt, tbl_pd, bsp_pml4_pa, rsp_va, entry_va)
+        || !build_trampoline(
+            gdt_pa,
+            tbl_pml4,
+            tbl_pdpt,
+            tbl_pd,
+            bsp_pml4_pa,
+            rsp_va,
+            entry_va,
+        )
     {
         line(out, &["[SMP] trampoline build refused — bring-up halted"]);
         return;
@@ -377,14 +397,14 @@ pub(crate) fn smp_step(
         return;
     }
     pause_tsc(200_000_000); // >= the spec's 10 ms at any real clock
-    // SIPI #1 (all-except-self). The delivery-mode field (bits 10:8)
-    // must be 110b = STARTUP — the first draft sent 0x4000|vec, a
-    // plain FIXED interrupt that the wait-for-SIPI AP ignores
-    // forever; the assert bit (14) rides along as 0x4000.
+                            // SIPI #1 (all-except-self). The delivery-mode field (bits 10:8)
+                            // must be 110b = STARTUP — the first draft sent 0x4000|vec, a
+                            // plain FIXED interrupt that the wait-for-SIPI AP ignores
+                            // forever; the assert bit (14) rides along as 0x4000.
     send_icr(0x000C_0600 | u64::from(sipi_vector()));
     let _ = wait_delivery();
     pause_tsc(20_000_000); // >= the spec's 200 µs
-    // SIPI #2 (the classic two-SIPI robustness pattern).
+                           // SIPI #2 (the classic two-SIPI robustness pattern).
     send_icr(0x000C_0600 | u64::from(sipi_vector()));
     let _ = wait_delivery();
     // Bounded wait for the alive flag (~5 s of TSC at a 1 GHz floor).
@@ -402,11 +422,20 @@ pub(crate) fn smp_step(
                 out,
                 &[
                     "[SMP] dbg: gdtr_base=0x",
-                    strutil::hex(u64::from(crate::memops::read_u32(TRAMPOLINE_PA + 0x102)), &mut s1),
+                    strutil::hex(
+                        u64::from(crate::memops::read_u32(TRAMPOLINE_PA + 0x102)),
+                        &mut s1,
+                    ),
                     " cr3=0x",
-                    strutil::hex(crate::memops::read_u32(TRAMPOLINE_PA + 0x110) as u64, &mut s2),
+                    strutil::hex(
+                        crate::memops::read_u32(TRAMPOLINE_PA + 0x110) as u64,
+                        &mut s2,
+                    ),
                     " entry=0x",
-                    strutil::hex(crate::memops::read_u32(TRAMPOLINE_PA + 0x130) as u64, &mut s3),
+                    strutil::hex(
+                        crate::memops::read_u32(TRAMPOLINE_PA + 0x130) as u64,
+                        &mut s3,
+                    ),
                 ],
             );
             return;
@@ -466,9 +495,15 @@ mod tests {
 
     #[test]
     fn trampoline_layout_is_consistent() {
-        assert!(0x90 + 39 <= 0x100, "the 64-bit stub fits before the records");
+        assert!(
+            0x90 + 39 <= 0x100,
+            "the 64-bit stub fits before the records"
+        );
         assert_eq!(0x8050, TRAMPOLINE_PA + 0x50);
         assert_eq!(0x8090, TRAMPOLINE_PA + 0x90);
-        assert!(0x102 + 4 <= 0x110, "the GDTR base fits before the CR3 record");
+        assert!(
+            0x102 + 4 <= 0x110,
+            "the GDTR base fits before the CR3 record"
+        );
     }
 }

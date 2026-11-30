@@ -220,10 +220,16 @@ i64 wait4(i64 pid, i32 *wstatus, i64 options)
     return sys6(SYS_WAIT, pid, (i64)wstatus, options, 0, 0);
 }
 
-/* no getpid(): the internal ABI has no pid arm (Linux nr 39 is
- * unmapped — ABI-VERSION's table). A wrapper that lied about it
- * would be worse than none; the shell identifies children by the
- * fork/wait4 answers, which is all it needs. */
+/* E2-1/ADR-0052: the pid arm exists — internal 37, past the
+ * 33..36 collision belt (the K22 lesson; see ABI-VERSION). The
+ * wrapper is the same thin trampoline as its family: the kernel's
+ * answer IS the value (a pid is never negative, so the -errno
+ * identities cannot collide). */
+
+i64 getpid(void)
+{
+    return sys6(SYS_GETPID, 0, 0, 0, 0, 0);
+}
 
 i64 read(int fd, void *buf, size_t n)
 {

@@ -744,7 +744,9 @@ pub(crate) fn ext2_over_ahci(
 fn rd_load(disk_start: u64, disk_len: u64, lba: u64, sec: &mut [u8; 512]) -> bool {
     let byte = lba.checked_mul(512);
     let Some(byte) = byte else { return false };
-    let Some(end) = byte.checked_add(512) else { return false };
+    let Some(end) = byte.checked_add(512) else {
+        return false;
+    };
     if end > disk_len {
         return false;
     }
@@ -756,13 +758,12 @@ fn rd_load(disk_start: u64, disk_len: u64, lba: u64, sec: &mut [u8; 512]) -> boo
 
 /// The ramdisk twin of `ext2_over_ahci`: same walk, memory transport.
 #[cfg(not(test))]
-pub(crate) fn ext2_over_ramdisk(
-    out: &mut dyn FnMut(&str),
-    disk_start: u64,
-    disk_len: u64,
-) {
+pub(crate) fn ext2_over_ramdisk(out: &mut dyn FnMut(&str), disk_start: u64, disk_len: u64) {
     if disk_len < 1024 {
-        line(out, &["[RD] module too small to carry a filesystem — skipping"]);
+        line(
+            out,
+            &["[RD] module too small to carry a filesystem — skipping"],
+        );
         return;
     }
     let load = |lba: u64, sec: &mut [u8; 512]| rd_load(disk_start, disk_len, lba, sec);
@@ -794,7 +795,10 @@ pub(crate) fn ext2_over_ramdisk(
             }
         }
     } else {
-        line(out, &["[RD] no GPT on this module — ext2 at LBA 0 (raw fallback)"]);
+        line(
+            out,
+            &["[RD] no GPT on this module — ext2 at LBA 0 (raw fallback)"],
+        );
     }
 
     // Superblock.
@@ -827,7 +831,10 @@ pub(crate) fn ext2_over_ramdisk(
         Err(e) => {
             line(
                 out,
-                &["[RD] root-inode geometry refused — refusing: ", err_name(&e)],
+                &[
+                    "[RD] root-inode geometry refused — refusing: ",
+                    err_name(&e),
+                ],
             );
             return;
         }
@@ -904,13 +911,19 @@ pub(crate) fn ext2_over_ramdisk(
     // hello.txt's INODE sector (the shared-buffer rule the pkgsrc walk
     // below follows too).
     if root.block0 >= sb.blocks_count || !load(base + u64::from(root.block0) * 2, &mut sec) {
-        line(out, &["[RD] root-dir re-read failed — skipping the registry load"]);
+        line(
+            out,
+            &["[RD] root-dir re-read failed — skipping the registry load"],
+        );
         return;
     }
     let elf_ino = match aegis_os::ext2::find_dirent(&sec, root.size, b"hello") {
         Ok(Some(ino)) if ino != hello_ino => ino,
         _ => {
-            line(out, &["[RD] /bin/hello not found — skipping the registry load"]);
+            line(
+                out,
+                &["[RD] /bin/hello not found — skipping the registry load"],
+            );
             return;
         }
     };
@@ -934,7 +947,10 @@ pub(crate) fn ext2_over_ramdisk(
     };
     let hsize = hnode.size as usize;
     if hsize == 0 || hsize > crate::exec_registry::DISK_IMAGE_MAX {
-        line(out, &["[RD] /bin/hello size outside the slot's bounds — skipping"]);
+        line(
+            out,
+            &["[RD] /bin/hello size outside the slot's bounds — skipping"],
+        );
         return;
     }
     let blocks_needed = hsize.div_ceil(1024);
@@ -985,13 +1001,19 @@ pub(crate) fn ext2_over_ramdisk(
     // Re-read the root-dir block AGAIN: `sec` holds /bin/hello's data
     // at this point (the shared-buffer rule, third application).
     if root.block0 >= sb.blocks_count || !load(base + u64::from(root.block0) * 2, &mut sec) {
-        line(out, &["[RD] root-dir re-read (pkgsrc) failed — skipping the repo source"]);
+        line(
+            out,
+            &["[RD] root-dir re-read (pkgsrc) failed — skipping the repo source"],
+        );
         return;
     }
     let pkg_ino = match aegis_os::ext2::dir_lookup(&root, &sec, sb.blocks_count, b"pkgsrc") {
         Ok(Some(ino)) => ino,
         _ => {
-            line(out, &["[RD] no /pkgsrc directory on this module — skipping the repo source"]);
+            line(
+                out,
+                &["[RD] no /pkgsrc directory on this module — skipping the repo source"],
+            );
             return;
         }
     };
@@ -1052,12 +1074,18 @@ pub(crate) fn ext2_over_ramdisk(
         };
         let fsize = fnode.size as usize;
         if fsize == 0 || fsize > crate::pkgsrc::SLOT_MAX {
-            line(out, &["[RD] ", name, ": size outside the slot's bounds — skipping"]);
+            line(
+                out,
+                &["[RD] ", name, ": size outside the slot's bounds — skipping"],
+            );
             continue;
         }
         let blocks_needed = fsize.div_ceil(1024);
         if blocks_needed > 12 {
-            line(out, &["[RD] ", name, ": needs an indirect chain — refusing"]);
+            line(
+                out,
+                &["[RD] ", name, ": needs an indirect chain — refusing"],
+            );
             continue;
         }
         let mut off = 0usize;
@@ -1083,11 +1111,17 @@ pub(crate) fn ext2_over_ramdisk(
             off += take2;
         }
         if !read_ok || off != fsize {
-            line(out, &["[RD] ", name, ": data read failed or short — skipping"]);
+            line(
+                out,
+                &["[RD] ", name, ": data read failed or short — skipping"],
+            );
             continue;
         }
         if !crate::pkgsrc::install(idx, &image[..fsize]) {
-            line(out, &["[RD] ", name, ": the store refused the install — skipping"]);
+            line(
+                out,
+                &["[RD] ", name, ": the store refused the install — skipping"],
+            );
             continue;
         }
         line(

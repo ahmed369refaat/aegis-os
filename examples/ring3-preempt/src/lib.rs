@@ -1392,9 +1392,12 @@ pipe_b_got:
     syscall
     cmp rax, -38
     jne 210f
-    mov eax, 39                       /* getpid — nr 39: unmapped -> -ENOSYS */
+    mov eax, 39                       /* getpid — nr 39: E2-1/ADR-0052 mapped it; the
+                                          answer must be THIS domain's id (45), never a
+                                          fabricated one — fork/wait4's contract rides on
+                                          the pid being the true identity */
     syscall
-    cmp rax, -38
+    cmp rax, 45
     jne 211f
     /* open(2) — nr 2, the slice-2 arm: the O_* word is TRANSLATED at
        the entry, never passed through (the internal encoding is a
@@ -1633,6 +1636,15 @@ wnohang_after:
     syscall
     cmp rax, 1
     jne 212f
+    mov eax, 39                       /* getpid — nr 39: the CHILD's own
+                                          answer must DIFFER from 45 (the
+                                          parent's) — the fork counter
+                                          moved; a copied pid would be a
+                                          lie the parent's wait4 relies
+                                          on never seeing */
+    syscall
+    cmp rax, 45
+    je 260f
     mov eax, 231                      /* exit_group(7) — a NONZERO code on
                                           purpose: the parent's wstatus
                                           check (7 << 8) is the proof the
@@ -1940,6 +1952,14 @@ slow_wr_spin:
 259: mov eax, 63
     mov edi, 259                      /* the over-quota exec was ACCEPTED */
     syscall
+260: mov eax, 231
+    mov edi, 260                      /* the fork child's getpid answered the
+                                          parent's pid — the identity fork
+                                          must never copy */
+    syscall
+    mov eax, 63                       /* the internal fallback (pre-v1 legibility) */
+    mov edi, 260
+    syscall
 
 258: mov eax, 63
     mov edi, 258                      /* the rogue's excursion failed */
@@ -2120,7 +2140,7 @@ slow_wr_spin:
     mov edi, 210
     syscall
 211: mov eax, 231
-    mov edi, 211                      /* getpid (nr 39) is not -ENOSYS */
+    mov edi, 211                      /* getpid (nr 39) did not answer this domain's id */
     syscall
     mov eax, 63                       /* the internal fallback (pre-v1 legibility) */
     mov edi, 211

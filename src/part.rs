@@ -670,6 +670,9 @@ mod tests {
         assert!(parse_gpt_entries(&e, &hdr, crc32(&e)).is_ok());
         // And the corpus produced SOME walkable mutations (not all
         // refusals — the mutator bites real fields).
-        assert!(mbr_ok + gpt_hdr_ok + gpt_ent_ok >= 3, "corpus too weak: {mbr_ok}/{gpt_hdr_ok}/{gpt_ent_ok}");
+        assert!(
+            mbr_ok + gpt_hdr_ok + gpt_ent_ok >= 3,
+            "corpus too weak: {mbr_ok}/{gpt_hdr_ok}/{gpt_ent_ok}"
+        );
     }
 }

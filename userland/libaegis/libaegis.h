@@ -52,6 +52,7 @@ static inline i64 sys6(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e)
 #define SYS_FORK        18
 #define SYS_EXEC        19
 #define SYS_WAIT        20
+#define SYS_GETPID      37 /* E2-1/ADR-0052: past the 33..36 collision belt */
 #define SYS_SCHED_YIELD 24
 #define SYS_PIPE_READ   30
 #define SYS_PIPE_WRITE  31
@@ -97,6 +98,7 @@ void   exit(int code) __attribute__((noreturn));
 i64   fork(void);
 i64   execve(const char *path, char *const argv[], char *const envp[]);
 i64   wait4(i64 pid, i32 *wstatus, i64 options);
+i64   getpid(void);
 i64   read(int fd, void *buf, size_t n);
 
 /* readline: one line from fd 0 into buf (max n-1 bytes + NUL).

@@ -497,7 +497,8 @@ mod tests {
             }
             let tail = core::mem::size_of::<ExceptionFrame>();
             backing[tail..tail + 8].copy_from_slice(&0x40_8F00_u64.to_le_bytes()); // user rsp
-            backing[tail + 8..tail + 16].copy_from_slice(&0x23_u64.to_le_bytes()); // user ss
+            backing[tail + 8..tail + 16].copy_from_slice(&0x23_u64.to_le_bytes());
+            // user ss
         }
         // SAFETY: the backing is u64-aligned; the frame and its CPL3
         // tail are exactly what park_from_frame reads.
@@ -547,11 +548,15 @@ mod tests {
         });
         assert!(!img.frame_parked, "the syscall image stays SYSRET-shaped");
         assert!(!img.needs_iretq());
-        assert_eq!(img.gprs[12], 0x40_2000, "its RCX slot holds the SYSCALL-ABI rip");
-        assert_eq!(img.gprs[4], 0x202, "its R11 slot holds the SYSCALL-ABI rflags");
+        assert_eq!(
+            img.gprs[12], 0x40_2000,
+            "its RCX slot holds the SYSCALL-ABI rip"
+        );
+        assert_eq!(
+            img.gprs[4], 0x202,
+            "its R11 slot holds the SYSCALL-ABI rflags"
+        );
     }
-
-
 
     /// gpr_at/set_gpr_at must agree with the frame field order exactly —
     /// a park/unpark round-trip through every index preserves every
@@ -697,8 +702,7 @@ mod entry {
     /// (the storm diagnostics separate domain 22's iretq re-entries
     /// from the writer's — the aggregate alone cannot attribute a
     /// frame-park to the witnessing domain).
-    static HANDOVER_IRETQ_BY_DOM: [AtomicU64; 32] =
-        [const { AtomicU64::new(0) }; 32];
+    static HANDOVER_IRETQ_BY_DOM: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 
     /// E0-1: the domain id the dispatching caller is about to resume —
     /// set right before `resume_parked` (single CPU: the slot cannot
@@ -922,7 +926,11 @@ mod entry {
     /// fail closed (typed errors), never silently.
     pub fn set_share_pool_base(pool_base: u64) -> bool {
         // SAFETY: single CPU, bring-up phase, before any ring-3 launch.
-        unsafe { (*core::ptr::addr_of_mut!(SHARES)).set_pool_base(pool_base).is_ok() }
+        unsafe {
+            (*core::ptr::addr_of_mut!(SHARES))
+                .set_pool_base(pool_base)
+                .is_ok()
+        }
     }
 
     /// The live share table (fork, munmap, teardown, the CoW fault).
@@ -1468,8 +1476,8 @@ pub use entry::{
 #[cfg(not(test))]
 pub use entry::{
     active, active_domain, active_exit, begin, current, enter_ring3, enter_ring3_parked,
-    handover_iretq_for_dom, handover_resume_counts, is_parked, kernel_mut, launch,
-    note_live_fault, park_from_frame, parked_count, parked_rip, patch_parked_rax, record_fault,
-    resume_kernel, resume_parked, saved_rip, saved_rsp, set_kernel, set_resume_domain,
-    stash_parked, take, take_parked, try_take, unpark_into_frame,
+    handover_iretq_for_dom, handover_resume_counts, is_parked, kernel_mut, launch, note_live_fault,
+    park_from_frame, parked_count, parked_rip, patch_parked_rax, record_fault, resume_kernel,
+    resume_parked, saved_rip, saved_rsp, set_kernel, set_resume_domain, stash_parked, take,
+    take_parked, try_take, unpark_into_frame,
 };

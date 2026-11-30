@@ -24,11 +24,11 @@ use crate::signal::{DefaultAction, SignalError};
 use crate::vfs::{Access, Credentials, InodeKind, Mode, ProcNode, VfsError};
 use crate::{
     syscall::{
-        SYS_CHROOT, SYS_CLOSE, SYS_DUP, SYS_IOCTL, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV,
-        SYS_IPC_RECV_WAIT, SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP,
-        SYS_MUNMAP, SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND, SYS_OPEN, SYS_PIPE, SYS_PIPE_READ,
-        SYS_PIPE_WRITE, SYS_READ, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGACTION, SYS_SPAWN, SYS_STAT,
-        SYS_UNLINK, SYS_WRITE,
+        SYS_CHROOT, SYS_CLOSE, SYS_DUP, SYS_GETPID, SYS_IOCTL, SYS_IPC_CALL, SYS_IPC_GRANT,
+        SYS_IPC_RECV, SYS_IPC_RECV_WAIT, SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR,
+        SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND, SYS_OPEN,
+        SYS_PIPE, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_READ, SYS_RENAME, SYS_SCHED_YIELD,
+        SYS_SIGACTION, SYS_SPAWN, SYS_STAT, SYS_UNLINK, SYS_WRITE,
     },
     Kernel, KernelError,
 };
@@ -234,6 +234,12 @@ pub enum SysRequest<'a> {
     NetRecv {
         len: u32,
     },
+    /// getpid() — E2-1/ADR-0052: the caller's own pid. Zero arguments,
+    /// zero authority exercised: the answer is the domain's own identity,
+    /// which the caller already participates in defining (its fork/exec/
+    /// wait answers all name it). No capability gate — there is nothing
+    /// to protect; the mask still gates the NUMBER like any other op.
+    GetPid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +250,8 @@ pub enum SysValue {
     Count(usize),
     /// A mapped address (mmap).
     Addr(u64),
+    /// The caller's own process id (getpid; E2-1/ADR-0052).
+    Pid(u32),
     Unit,
 }
 
@@ -764,6 +772,16 @@ impl<const N: usize> Kernel<N> {
                 Ok(SysValue::Count(wake as usize))
             }
             SysRequest::SchedYield => Ok(SysValue::Unit),
+            // E2-1/ADR-0052: getpid — the domain id IS the pid here
+            // (alloc_pid and Domain::spawned/forked take the same
+            // value; create_domain's supervisor insert binds them at
+            // spawn). The executor runs post-gate like everything
+            // else; there is no capability to check — identity is not
+            // authority.
+            SysRequest::GetPid => {
+                let d = self.domain_mut(domain_id).map_err(into_sys)?;
+                Ok(SysValue::Pid(d.id))
+            }
             SysRequest::SigAction {
                 signum,
                 handler,
@@ -1481,6 +1499,7 @@ fn syscall_nr(req: &SysRequest<'_>) -> u8 {
         SysRequest::PipeWrite { .. } => SYS_PIPE_WRITE,
         SysRequest::Ioctl { .. } => SYS_IOCTL,
         SysRequest::NetRecv { .. } => SYS_NET_RECV,
+        SysRequest::GetPid => SYS_GETPID,
     }
 }
 

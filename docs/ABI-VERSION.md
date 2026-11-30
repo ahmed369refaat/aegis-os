@@ -46,6 +46,7 @@ live domain (ADR-0003's refuse rule).
 | 87 unlink | 17 | Phase 6 S1: unlink(2)+rmdir(2) folded — the core's unlink refuses a non-empty directory with `-ENOTEMPTY` and unlinks an empty one (Linux rmdir(2)'s nr 84 has no separate entry; the fold is documented, errno-exact) |
 | 161 chroot | 15 | Phase 6 S1. **Internal-ABI note (v0.4, frozen)**: internal slot 15 is `rt_sigreturn`'s legacy home — the signal trampolines in the field call it as internal 15, so chroot is reachable from ring 3 ONLY through the Linux entry (nr 161). The supervisor API keeps `SysRequest::Chroot` (kmain/tests). This is the same collision discipline as uname/63: a pass-through would answer sigreturn to a chroot caller, so the internal table maps 15 to SIGRETURN first and the SYS_CHROOT arm serves Linux mode only |
 | 61 wait4 | 20 | **blocks via the rip-2 re-execute park** (slice 3): not-ready parks with rip ON the 2-byte `syscall` instruction and rax = the ORIGINAL nr read from the frame's RAX slot — resume re-runs the very arm (the park machinery stays ABI-blind; found live: parking with the TRANSLATED nr made the re-executed entry answer -ENOSYS for a number the whitelist never maps). The child's completion wakes the parent through the waiter registry (`set_runnable` — the same block/wake primitive nanosleep and the IPC rendezvous use). WNOHANG (0x1) honored: nothing-ready answers 0; every other option bit refuses -EINVAL (WUNTRACED/WCONTINUED report job-control states we do not have — the slice-2 open discipline). rusage is accepted and ignored (no accounting yet — documented, not faked). pid: >0 = that child, -1/0 = any, other negatives -ECHILD; no/not-a child -ECHILD. **The reaped child's completed-mailbox entry is consumed BY the arm** — its teardown runs there (frames via `free_frames_of`, then `exit_process` records the zombie `wait_process` reaps; `destroy_domain` is never used: the supervisor removal erases the meta the zombie needs — found live in the slice-3 hunt), so the spawner's drain never sees it. **The wstatus target must be writable in the caller's OWN tables (P+U+W)**: a fork-CoW-shared page is read-only in both tables and the kernel's direct write answers -EFAULT loudly (ADR-0007: a CPL0 fault is a kernel bug — Linux services the CoW for put_user; we refuse — a careful program passes a private page, as the blob does with a post-fork mmap) |
+| 39 getpid | 37 | **E2-1/ADR-0052: the pid arm** — zero arguments, zero authority: the answer is the caller's own pid (the domain id IS the pid; `alloc_pid` and `Domain::spawned`/`forked` take the same value). The internal id 37 avoids the 33..36 collision belt (33 devreg, 34 stat, 35 nanosleep's legacy Linux mapping, 36 rename — the K22 lesson): an internal-ABI domain's `SYS_GETPID` reaches the arm it names. In EVERY shipped profile's mask AND every degraded (Tighten) surface — identity is not authority, a tightened domain can still ask who it is; a hand-built profile without the bit is `Masked` like any other arm |
 | 62 kill | 14 | |
 | 228 clock_gettime | 23 | |
 
@@ -64,7 +65,8 @@ the SYS_WAIT arm the ADR-0022 D7 core was waiting for, with the
 rip-2 re-execute park for its blocking path; `execve` — nr 59 — until
 slice 4: the ELF loader + the SYS_EXEC arm landed as one atomic
 change, mapped and implemented in the same commit, never half-mapped
-to answer a wrong thing first.)
+to answer a wrong thing first; `getpid` — nr 39 — until E2-1/ADR-0052,
+when the pid arm landed with the same one-commit discipline.)
 
 Lane proof: blob mode 13 (`[M3] linux-abi:` marker) — one domain
 speaking ONLY Linux nrs: console write, the pipe split, the byte
@@ -73,8 +75,9 @@ store/load + the MAP_SHARED refusal, **open(2) with O_RDWR|O_CREAT on
 `/pub/s.txt` (the world-writable subtree — the domain's uid is
 1000+id), write/close, an O_RDONLY reopen with read-back through an
 independent cursor, and the O_EXCL (0xC2) and O_APPEND (0x442)
--EINVAL refusals** (slice 2), the uname(63) and getpid(39)
-`-ENOSYS` probes, fork + the CoW child store, **wait4 (61) — slice 3:
+-EINVAL refusals** (slice 2), the uname(63) `-ENOSYS` probe and the getpid(39)
+identity probe (E2-1: the parent reads 45, the fork child its own —
+never a copy), fork + the CoW child store, **wait4 (61) — slice 3:
 the WNOHANG probe (the fork-parked child is not ready -> exactly 0),
 the BLOCKING wait on a private scratch page (the syscall parks
 rip-2; the dispatcher runs the child, whose exit(7) wakes the parent

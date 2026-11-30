@@ -252,6 +252,7 @@ pub fn rax_of(v: SysValue) -> u64 {
         SysValue::FdPair(r, w) => pack_pipe(r, w),
         SysValue::Count(n) => n as u64,
         SysValue::Addr(a) => a,
+        SysValue::Pid(pid) => u64::from(pid),
         SysValue::Unit => 0,
     }
 }

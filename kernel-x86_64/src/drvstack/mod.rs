@@ -237,10 +237,7 @@ pub fn driver_stack_step<const N: usize>(
                             top,
                         );
                     } else {
-                        line(
-                            out,
-                            &["[SMP] AP frames unavailable — bring-up skipped"],
-                        );
+                        line(out, &["[SMP] AP frames unavailable — bring-up skipped"]);
                     }
                 }
                 irq::irq_step(out, madt_view.as_ref());

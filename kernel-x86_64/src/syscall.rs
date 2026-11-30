@@ -50,15 +50,16 @@ use aegis_os::syscall::Abi;
 #[cfg(not(test))]
 use aegis_os::syscall::{
     SYSCALL_COUNT, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_DEVREG, SYS_EXEC, SYS_EXIT, SYS_FORK,
-    SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT, SYS_IPC_REPLY, SYS_IPC_SEND,
-    SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NET_RECV,
-    SYS_NET_SEND, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGACTION,
-    SYS_SIGRETURN, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
+    SYS_GETPID, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT, SYS_IPC_REPLY,
+    SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP,
+    SYS_NET_RECV, SYS_NET_SEND, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_RENAME, SYS_SCHED_YIELD,
+    SYS_SIGACTION, SYS_SIGRETURN, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
 };
 #[cfg(test)]
 use aegis_os::syscall::{
-    SYSCALL_COUNT, SYS_CLOCK_GETTIME, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_KILL, SYS_LISTDIR,
-    SYS_NANOSLEEP, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGRETURN, SYS_STAT, SYS_WAIT, SYS_WRITE,
+    SYSCALL_COUNT, SYS_CLOCK_GETTIME, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETPID, SYS_KILL,
+    SYS_LISTDIR, SYS_NANOSLEEP, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGRETURN, SYS_STAT, SYS_WAIT,
+    SYS_WRITE,
 };
 
 /// errno values this layer returns (negated, Linux-style, in RAX).
@@ -202,9 +203,12 @@ mod tests {
         assert_eq!(translate_nr(262, true), Some(SYS_STAT as u64));
         assert_eq!(translate_nr(82, true), Some(SYS_RENAME as u64));
         assert_eq!(translate_nr(264, true), Some(SYS_RENAME as u64));
+        // E2-1/ADR-0052: getpid(39) joins the mapped set — the
+        // caller's own pid, the identity arm.
+        assert_eq!(translate_nr(39, true), Some(SYS_GETPID as u64));
         assert_eq!(translate_nr(4, true), None, "old stat stays unmapped");
         assert_eq!(translate_nr(5, true), None, "fstat stays unmapped");
-        for nr in [4u64, 12, 32, 39, 63, 64, 293] {
+        for nr in [4u64, 12, 32, 63, 64, 293] {
             assert_eq!(translate_nr(nr, true), None, "nr {nr}");
         }
     }
@@ -369,6 +373,12 @@ mod exec {
             Decision::Allowed if nr8 == SYS_STAT => sys_stat(run, a1, a2),
             Decision::Allowed if nr8 == SYS_RENAME => sys_rename(run, a1, a2),
             Decision::Allowed if nr8 == SYS_LISTDIR => sys_listdir(run, a1, a2, a3),
+            // E2-1/ADR-0052: getpid — the caller's own pid. The arm
+            // is the zero-argument identity: no user pointers, no
+            // capability, no state touched. The whitelist maps Linux
+            // nr 39 here; the internal id 37 has no collision (the
+            // K22 rename lesson's discipline).
+            Decision::Allowed if nr8 == SYS_GETPID => sys_getpid(run),
             Decision::Allowed if nr8 == SYS_CHROOT => sys_chroot(run, a1),
             Decision::Allowed if nr8 == SYS_MMAP => sys_mmap(run, a1, a2, a3, _a4, linux_abi),
             Decision::Allowed if nr8 == SYS_MUNMAP => sys_munmap(run, a1, a2),
@@ -1008,6 +1018,27 @@ mod exec {
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
         n as u64
+    }
+
+    /// SYS_GETPID() — E2-1/ADR-0052: the caller's own pid. Zero
+    /// arguments (any argument register content is ignored — the
+    /// shape is `pid_t getpid(void)`), zero user pointers, zero
+    /// capability checks: the answer is the run's own domain id,
+    /// which the caller's fork/wait answers already name. The
+    /// executor runs on the LIVE kernel so the accounting (used-bit,
+    /// syscall counter) lands exactly once, like every other arm.
+    fn sys_getpid(run: &mut crate::sched::context::UserRun) -> u64 {
+        use aegis_os::sys::SysRequest;
+        let Some(k) = context::kernel_mut() else {
+            return (-ENOSYS) as u64;
+        };
+        match k.execute(run.domain, SysRequest::GetPid) {
+            Ok(v) => sysabi::rax_of(v),
+            // UnknownDomain is unreachable (the run's domain was
+            // spawned by kmain); any other refusal is the honest
+            // errno, not a fabricated pid.
+            Err(e) => sysabi::errno_of(&e) as u64,
+        }
     }
 
     /// SYS_LISTDIR(fd, buf, len) — Phase 7: the shell's `ls`. The
