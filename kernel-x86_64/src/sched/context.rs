@@ -1106,7 +1106,7 @@ mod entry {
             // counter flips from the sysretq column to the iretq one.
             // The tick path is unaffected: `unpark_into_frame` never
             // reads the flag.
-            frame_parked: false, // NEGATIVE CONTROL (temp)
+            frame_parked: true,
         };
         for (i, gpr) in ctx.gprs.iter_mut().enumerate() {
             *gpr = super::gpr_at(frame, i);
