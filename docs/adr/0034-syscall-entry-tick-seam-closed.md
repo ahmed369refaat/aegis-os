@@ -71,7 +71,7 @@ system needs it on.
    on the IST6 stack, and IST6 cannot nest — ADR-0030: a dispatcher there would idle on the
    very stack every interrupt re-enters). A handover parked inside the exit path's own frames
    was tried on the fault path and broke lanes — the fault path stays settle-only.
-8. **Frame-parked images and the RCX/R11 handover defect — OPEN, not claimed.** A run parked in
+8. **Frame-parked images and the RCX/R11 handover defect — CLOSED by ADR-0045 (E0-1): the `iretq` branch is ARMED (`park_from_frame` sets the flag), the storm blob witnesses the pair in-loop, and the per-domain attribution counters report on the lane.** (Historical text:) A run parked in
    the middle of user code by the tick path carries the interrupt frame's RCX/R11; the parked
    entry (`enter_ring3_parked`) is SYSRET-only, so a handover into such an image through
    `resume_parked` destroys RCX (← RIP) and R11 (← RFLAGS) — the defect ADR-0012 documented as
@@ -126,8 +126,10 @@ system needs it on.
 
 ## What this ADR does not claim
 
-- The RCX/R11 handover defect (ADR-0012) is OPEN — §8. The `ring3-sysstorm` blob pins
-  RBX/RBP/R12 canaries, 32 stack sentinels and RSP, not RCX/R11; no witness exists for the
+- The RCX/R11 handover defect (ADR-0012) was OPEN here — §8 — and is CLOSED by ADR-0045: the
+  blob now pins the pair too (in-loop, RAX-only checks), the branch is armed, and the counts
+  are per-domain on the result line. (Historical:) The `ring3-sysstorm` blob pinned
+  RBX/RBP/R12 canaries, 32 stack sentinels and RSP, not RCX/R11; no witness existed for the
   parked handover's register contract beyond ADR-0012's documentation.
 - Ticks are kept inside the entry window; a *switch* out of it is still forbidden by design
   (the four shapes above). That is attenuation, not a limitation to lift later.

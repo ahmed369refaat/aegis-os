@@ -5176,7 +5176,7 @@ fn p2_1_sysstorm_step<const N: usize>(
     // (c) the storm: the writer (mode 1 of the ADR-0012 blob — 4
     // SYS_WRITE rounds beside a syscall-heavy neighbour) and the
     // sysstorm domain (24 000 yields, own-state verification).
-    const STORM_YIELDS: u64 = 24_000;
+    const STORM_YIELDS: u64 = 24_000; // E0-1: MANY yields (each a dispatcher cycle) with a SHORT spin between — the dispatcher-onto-frame-parked sequence (yield → other domain runs → tick parks me mid-spin → that domain exits → dispatcher picks me up frame-parked) needs many cycles to fire
     // The entry-window tick is a TIMING event — the tick must land
     // inside the stub's ~2-instruction window mid-syscall — and a run
     // whose phase never aligns gets ONE honest retry at 1/256: a
@@ -5187,7 +5187,18 @@ fn p2_1_sysstorm_step<const N: usize>(
     let mut storm_ok_all = true;
     let mut writer_ok_all = true;
     static WRITER_DATA: [u8; 0x90] = storm_writer_data_page();
-    static STORM_DATA: [u8; 8] = STORM_YIELDS.to_le_bytes();
+    static STORM_DATA: [u8; 0x30] = {
+        // [0x000] the yield count; [0x018]/[0x020] the blob's own
+        // pair-parking slots (E0-1's witness reads them back on fail).
+        let mut d = [0u8; 0x30];
+        let y = STORM_YIELDS.to_le_bytes();
+        let mut i = 0;
+        while i < 8 {
+            d[i] = y[i];
+            i += 1;
+        }
+        d
+    };
 
     /// The writer's data page (the preempt demo's mode-1 page, same
     /// shape): mode byte 1, then four 22-byte messages at
@@ -5249,6 +5260,26 @@ fn p2_1_sysstorm_step<const N: usize>(
                 hw::halt_forever();
             }
         };
+        // E0-1's frame-park producer: a SECOND spinner (same blob,
+        // domain 23). Two CPU-bound spinners preempt EACH OTHER in the
+        // middle of the inter-syscall spin — the exact window whose
+        // RCX/R11 image the dispatcher handover must restore. A lone
+        // runnable domain is never switched (nothing to switch TO), so
+        // the writer alone could never park the storm mid-spin.
+        let storm2 = match mm::user::spawn_user_blob(
+            k,
+            pool,
+            23,
+            aegis_os::profile::service_profile(),
+            RING3_SYSSTORM,
+            &STORM_DATA,
+        ) {
+            Ok(sp) => sp,
+            Err(_) => {
+                line(out, &["[P2-1] ERROR: sysstorm-2 spawn failed; halting"]);
+                hw::halt_forever();
+            }
+        };
         {
             let mut b1 = [0u8; 20];
             let mut b2 = [0u8; 20];
@@ -5259,7 +5290,7 @@ fn p2_1_sysstorm_step<const N: usize>(
                     strutil::dec(rounds, &mut b1),
                     ": domain 22 makes ",
                     strutil::dec(STORM_YIELDS, &mut b2),
-                    " yield excursions, writer 21 parked beside it",
+                    " yield excursions, writer 21 parked beside it, spinner 23 sparring with it mid-spin",
                 ],
             );
         }
@@ -5270,6 +5301,10 @@ fn p2_1_sysstorm_step<const N: usize>(
         crate::sched::context::stash_parked(
             writer.run,
             crate::sched::context::ParkedContext::from_user_context(&writer.ctx),
+        );
+        crate::sched::context::stash_parked(
+            storm2.run,
+            crate::sched::context::ParkedContext::from_user_context(&storm2.ctx),
         );
         let kernel_cr3 = hw::read_cr3();
         storm.run.tables.activate();
@@ -5292,7 +5327,7 @@ fn p2_1_sysstorm_step<const N: usize>(
             if let Some(run) = crate::sched::context::try_take() {
                 let dom = run.domain;
                 let exit = run.exit;
-                if dom == 22 {
+                if dom == 22 || dom == 23 {
                     storm_exit = Some(exit);
                 }
                 if dom == 21 {
@@ -5303,7 +5338,7 @@ fn p2_1_sysstorm_step<const N: usize>(
                 progressed = true;
             }
             while let Some((dom, exit)) = crate::sched::park::completed_drain() {
-                if dom == 22 {
+                if dom == 22 || dom == 23 {
                     storm_exit = Some(exit);
                 }
                 if dom == 21 {
@@ -5375,7 +5410,7 @@ fn p2_1_sysstorm_step<const N: usize>(
     if storm_ok_all && writer_ok_all {
         line(
             out,
-            &["[P2-1] sysstorm round 1: storm_exit=0 writer_exit=0 user_state=intact (callee-saved canaries + 32 stack sentinels + rsp — verified by the domain itself; exit 0 only if every check passed)"],
+            &["[P2-1] sysstorm round 1: storm_exit=0 writer_exit=0 user_state=intact (callee-saved canaries + 32 stack sentinels + rsp + the RCX/R11 pair across the preemption window — verified by the domain itself; exit 0 only if every check passed)"],
         );
     }
 
@@ -5423,6 +5458,7 @@ fn p2_1_sysstorm_step<const N: usize>(
     let deferred = crate::sched::preempt::deferred_switches() - deferred0;
     {
         let (iretq, sysretq) = crate::sched::context::handover_resume_counts();
+        let storm_iretq = crate::sched::context::handover_iretq_for_dom(22);
         let mut b0 = [0u8; 20];
         let mut b0b = [0u8; 20];
         let mut b1 = [0u8; 20];
@@ -5433,6 +5469,8 @@ fn p2_1_sysstorm_step<const N: usize>(
         let mut b6 = [0u8; 20];
         let mut b7 = [0u8; 20];
         let mut b8 = [0u8; 20];
+        let mut b9 = [0u8; 20];
+        let mut b10 = [0u8; 20];
         line(
             out,
             &[
@@ -5456,6 +5494,10 @@ fn p2_1_sysstorm_step<const N: usize>(
                 strutil::dec(iretq, &mut b7),
                 " sysretq=",
                 strutil::dec(sysretq, &mut b8),
+                ") per-domain iretq (storm22=",
+                strutil::dec(storm_iretq, &mut b9),
+                " spinner23=",
+                strutil::dec(crate::sched::context::handover_iretq_for_dom(23), &mut b10),
                 ")",
             ],
         );

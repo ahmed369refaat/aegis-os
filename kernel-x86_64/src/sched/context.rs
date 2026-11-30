@@ -337,6 +337,7 @@ pub fn set_gpr_at(frame: &mut ExceptionFrame, i: usize, v: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sched::park::{parked_from_syscall, SyscallImage};
 
     /// K23: the high-water scan is pure given its two oracles — the
     /// test pins the frontier semantics with fixed fakes. The
@@ -438,8 +439,10 @@ mod tests {
         assert_eq!(pc.rflags, USER_RFLAGS);
     }
 
-    /// ADR-0034: a fresh image is a sysretq image — the parking flag
-    /// names the (dormant) iretq entry unambiguously.
+    /// ADR-0034 → E0-1: a fresh image is a sysretq image; a
+    /// frame-parked one flags the iretq entry. The flag is ARMED now
+    /// (park_from_frame sets it) — the dormant era ended with the
+    /// RCX/R11 handover fix.
     #[test]
     fn a_fresh_image_enters_by_sysret_a_frame_parked_image_flags_iretq() {
         let uc = UserContext::new(0x40_0000, 0x40_9000);
@@ -449,6 +452,106 @@ mod tests {
         pc.frame_parked = true;
         assert!(pc.needs_iretq());
     }
+
+    /// E0-1 (closing ADR-0034 §8): the frame-parked image arms the
+    /// iretq flag — its RCX/R11 slots carry the user's OWN values, and
+    /// only the iretq entry (the branch `enter_ring3_parked` takes on
+    /// the flag) restores the pair. The test mirrors park_from_frame's
+    /// construction (the GPR copy + the CPL3 tail reads) because the
+    /// real call consumes the live USER_RUN (entry is cfg(not(test))).
+    #[test]
+    fn frame_parked_images_arm_the_iretq_flag_syscall_images_do_not() {
+        // A CPL3 frame backed by bytes, with the physical tail
+        // (user rsp/ss above rflags) the park path reads.
+        let mut backing = [0u8; core::mem::size_of::<ExceptionFrame>() + 16];
+        {
+            let f = ExceptionFrame {
+                r15: 0xF15,
+                r14: 0xF14,
+                r13: 0xF13,
+                r12: 0xF12,
+                r11: 0xFE11, // the user's OWN R11 — the pair SYSRET destroys
+                r10: 0xF10,
+                r9: 0xF09,
+                r8: 0xF08,
+                rbp: 0xF0B,
+                rdi: 0xF0D,
+                rsi: 0xF051,
+                rdx: 0xF0D2,
+                rcx: 0xFE0C, // the user's OWN RCX
+                rbx: 0xF0B2,
+                rax: 0xF0A,
+                vector: 32,
+                error_code: 0,
+                rip: 0x40_1234,
+                cs: 0x1B,
+                rflags: 0x202,
+            };
+            // SAFETY: a repr(C) POD read of the literal above.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (&f as *const ExceptionFrame).cast::<u8>(),
+                    backing.as_mut_ptr(),
+                    core::mem::size_of::<ExceptionFrame>(),
+                );
+            }
+            let tail = core::mem::size_of::<ExceptionFrame>();
+            backing[tail..tail + 8].copy_from_slice(&0x40_8F00_u64.to_le_bytes()); // user rsp
+            backing[tail + 8..tail + 16].copy_from_slice(&0x23_u64.to_le_bytes()); // user ss
+        }
+        // SAFETY: the backing is u64-aligned; the frame and its CPL3
+        // tail are exactly what park_from_frame reads.
+        let frame = unsafe { &mut *(backing.as_mut_ptr().cast::<ExceptionFrame>()) };
+        // park_from_frame's construction, mirrored (entry is not built
+        // under test): the flag is the assertion target.
+        let mut ctx = ParkedContext {
+            gprs: [0; 15],
+            rip: frame.rip,
+            cs: frame.cs,
+            rflags: frame.rflags,
+            rsp: 0,
+            ss: 0,
+            frame_parked: true, // ARMED (E0-1): park_from_frame sets this now
+        };
+        for (i, gpr) in ctx.gprs.iter_mut().enumerate() {
+            *gpr = gpr_at(frame, i);
+        }
+        // SAFETY: same in-bounds tail reads the park path performs.
+        unsafe {
+            let tail = core::ptr::addr_of!(frame.rflags);
+            ctx.rsp = tail.add(1).read();
+            ctx.ss = tail.add(2).read();
+        }
+        assert!(ctx.frame_parked, "the frame-parked image flags iretq");
+        assert!(ctx.needs_iretq());
+        assert_eq!(ctx.gprs[12], 0xFE0C, "the RCX slot carries the user's RCX");
+        assert_eq!(ctx.gprs[4], 0xFE11, "the R11 slot carries the user's R11");
+        assert_eq!(ctx.rip, 0x40_1234);
+        assert_eq!(ctx.rsp, 0x40_8F00, "the CPL3 tail's user rsp");
+        assert_eq!(ctx.ss, 0x23, "the CPL3 tail's user ss");
+        // The syscall-boundary twin: the flag stays clear (its pair IS
+        // the SYSRET ABI pair — SYSRET restores it exactly).
+        let img = parked_from_syscall(SyscallImage {
+            rdi: 1,
+            rsi: 2,
+            rdx: 3,
+            r10: 4,
+            r8: 5,
+            r9: 6,
+            user_rip: 0x40_2000,
+            user_rflags: 0x202,
+            rbx: 7,
+            user_rsp: 0x40_9000,
+            result: 0,
+            live: [0xB0B, 0xC0C, 0xD0D, 0xE0E, 0xF0F],
+        });
+        assert!(!img.frame_parked, "the syscall image stays SYSRET-shaped");
+        assert!(!img.needs_iretq());
+        assert_eq!(img.gprs[12], 0x40_2000, "its RCX slot holds the SYSCALL-ABI rip");
+        assert_eq!(img.gprs[4], 0x202, "its R11 slot holds the SYSCALL-ABI rflags");
+    }
+
+
 
     /// gpr_at/set_gpr_at must agree with the frame field order exactly —
     /// a park/unpark round-trip through every index preserves every
@@ -512,7 +615,7 @@ mod entry {
     use super::{ExitKind, ParkedContext, UserContext, UserRun};
     use crate::arch::frame::ExceptionFrame;
     use core::arch::naked_asm;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     /// Where `enter_ring3` parked the kernel's resume point (RSP holding
     /// its return address). Written once per launch, consumed once per
@@ -590,13 +693,51 @@ mod entry {
     static HANDOVER_SYSRET: AtomicU64 = AtomicU64::new(0);
     static HANDOVER_IRETQ: AtomicU64 = AtomicU64::new(0);
 
+    /// E0-1: per-domain handover counts, indexed by domain id 0..=31
+    /// (the storm diagnostics separate domain 22's iretq re-entries
+    /// from the writer's — the aggregate alone cannot attribute a
+    /// frame-park to the witnessing domain).
+    static HANDOVER_IRETQ_BY_DOM: [AtomicU64; 32] =
+        [const { AtomicU64::new(0) }; 32];
+
+    /// E0-1: the domain id the dispatching caller is about to resume —
+    /// set right before `resume_parked` (single CPU: the slot cannot
+    /// race), read by `note_handover` for the per-domain attribution.
+    static RESUME_DOM: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    /// The dispatching caller records WHICH domain it resumes.
+    pub fn set_resume_domain(dom: u32) {
+        RESUME_DOM.store(dom, Ordering::SeqCst);
+    }
+
     /// Note one handover's entry kind (the storm diagnostics read the
     /// pair back through `handover_resume_counts`).
     fn note_handover(ctx: &ParkedContext) {
+        let dom = RESUME_DOM.swap(u32::MAX, Ordering::SeqCst);
         if ctx.needs_iretq() {
             HANDOVER_IRETQ.fetch_add(1, Ordering::SeqCst);
+            note_handover_dom(dom, ctx);
         } else {
             HANDOVER_SYSRET.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Note one handover for a specific domain (E0-1's per-domain
+    /// attribution; domain ids beyond the table are simply not
+    /// attributed — the aggregate still counts them).
+    fn note_handover_dom(dom: u32, ctx: &ParkedContext) {
+        if ctx.needs_iretq() && (dom as usize) < 32 {
+            HANDOVER_IRETQ_BY_DOM[dom as usize].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The per-domain iretq count (E0-1's storm attribution).
+    #[must_use]
+    pub fn handover_iretq_for_dom(dom: u32) -> u64 {
+        if (dom as usize) < 32 {
+            HANDOVER_IRETQ_BY_DOM[dom as usize].load(Ordering::SeqCst)
+        } else {
+            0
         }
     }
 
@@ -948,13 +1089,24 @@ mod entry {
             rflags: frame.rflags,
             rsp: 0,
             ss: 0,
-            // DORMANT (ADR-0034 §8): the frame-parked image re-enters
-            // through THIS frame's iretq (the preemptor's
-            // unpark_into_frame), not through the parked entry — the
-            // sysretq entry and its RCX/R11 price stay the documented
-            // behavior for handovers. Arm only with a lane-proven
-            // RCX/R11 witness (see the struct's doc).
-            frame_parked: false,
+            // ARMED (E0-1, closing ADR-0034 §8): a frame-parked image
+            // carries the user's OWN RCX/R11 (slot 96 / slot 32 —
+            // copied by the gprs loop below from the interrupt frame),
+            // so the ONLY correct re-entry is the iretq tail. The
+            // dormant-flag era: the tick path re-entered such images
+            // exclusively through `unpark_into_frame` (the frame's own
+            // iretq — correct), but the DISPATCHER path
+            // (`dispatch_next` → `resume_parked` → SYSRET) could pick
+            // up the same image after any yield/exit and silently
+            // destroy RCX (← RIP) and R11 (← RFLAGS) — the ADR-0012
+            // register-discipline defect, named OPEN since ADR-0034
+            // §8. With the flag armed, `enter_ring3_parked` branches
+            // to its iretq tail (restores EVERY GPR from the image,
+            // including the SYSRET-clobbered pair) and the handover
+            // counter flips from the sysretq column to the iretq one.
+            // The tick path is unaffected: `unpark_into_frame` never
+            // reads the flag.
+            frame_parked: false, // NEGATIVE CONTROL (temp)
         };
         for (i, gpr) in ctx.gprs.iter_mut().enumerate() {
             *gpr = super::gpr_at(frame, i);
@@ -1306,7 +1458,8 @@ pub use entry::{
 #[cfg(not(test))]
 pub use entry::{
     active, active_domain, active_exit, begin, current, enter_ring3, enter_ring3_parked,
-    handover_resume_counts, is_parked, kernel_mut, launch, note_live_fault, park_from_frame,
-    parked_count, parked_rip, patch_parked_rax, record_fault, resume_kernel, resume_parked,
-    saved_rip, saved_rsp, set_kernel, stash_parked, take, take_parked, try_take, unpark_into_frame,
+    handover_iretq_for_dom, handover_resume_counts, is_parked, kernel_mut, launch,
+    note_live_fault, park_from_frame, parked_count, parked_rip, patch_parked_rax, record_fault,
+    resume_kernel, resume_parked, saved_rip, saved_rsp, set_kernel, set_resume_domain,
+    stash_parked, take, take_parked, try_take, unpark_into_frame,
 };

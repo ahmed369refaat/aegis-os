@@ -687,6 +687,9 @@ mod boot {
                             // write lands in ITS tables).
                             deliver_to_parked(&mut run, &mut ctx);
                             context::begin(run);
+                            // E0-1: attribute the coming handover to
+                            // THIS domain (per-domain iretq counts).
+                            context::set_resume_domain(next);
                             context::resume_parked(&ctx);
                             // Returned: EITHER the resumed run EXITED
                             // (USER_RUN holds it — both exit paths
