@@ -5145,7 +5145,7 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         if clean == 1 {
             line(
                 &mut out,
-                &["[E2-3] table-supervisor: PID 1 walked the declarative service table — 2 services (/bin/sh x2, /bin/exec-target x1), every run reaped with wstatus 0, exit 0 (the E1-2 follow-up)"],
+                &["[E2-3] table-supervisor: PID 1 walked the declarative service table — 2 services (/bin/sh x2, /bin/exec-target x1), every run reaped with wstatus 0, a 50 ms backoff between runs (E3-1b), exit 0 (the E1-2 follow-up)"],
             );
         } else {
             let mut b1 = [0u8; 20];

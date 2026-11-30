@@ -379,9 +379,10 @@ _ring3_start:
        +2, stride 130. For each service, fork, the exec child execve's the
        TABLE's path (not a hardcoded string) → the parent mmaps a
        FRESH wstatus target (the CoW rule, per cycle) → blocking
-       wait4 reaps → wstatus 0 verified → respawn until the budget.
-       The whole run: every service's every run verified, then
-       exit_group(0). Failure exits 83..86 (mode 2's own range):
+       wait4 reaps → wstatus 0 verified → [the E3-1b restart backoff:
+       a 50 ms nanosleep before the next fork] → respawn until the
+       budget. The whole run: every service's every run verified,
+       then exit_group(0). Failure exits 83..86 (mode 2's own range):
        83 the table is malformed (count 0 or beyond 8), 84 a fork
        refused, 85 a wstatus mmap failed, 86 a wait4 errno that is
        not ECHILD. A nonzero wstatus names the service and wstatus:
@@ -446,7 +447,27 @@ _ring3_start:
     jne 73f                           /* nonzero: mode 2's namer */
     inc r12d                          /* one more VERIFIED run */
     cmp r12d, ebx
-    jl 68b                            /* the restart policy: fork AGAIN */
+    jge 751f                          /* the budget is complete — skip the backoff (no sleep after the LAST run) */
+    /* ── the restart backoff (E3-1b / ADR-0053's named residual):
+       sleep 50 ms BEFORE forking this service again. A supervisor
+       that respawns instantly hammers a failing service (and the
+       fork queue); the backoff paces the restart without touching
+       the table format — the budget field already bounds the runs.
+       nanosleep(2) nr 35: req at data+0x700 (tv_sec=0, tv_nsec=
+       50,000,000), rem at data+0x710 (the kernel's remaining-time
+       out-param — never examined; an interrupted sleep just paces
+       the NEXT cycle). A refused sleep is NOT fatal: pacing is
+       policy, not correctness — the walk continues whatever the
+       kernel answers. */
+    mov qword ptr [0x00403700], 0     /* tv_sec = 0 */
+    mov rax, 50000000
+    mov qword ptr [0x00403708], rax   /* tv_nsec = 50 ms */
+    mov eax, 35                       /* nanosleep(&req, &rem) */
+    mov rdi, 0x00403700
+    mov rsi, 0x00403710
+    syscall
+751: cmp r12d, ebx
+    jl 68b                            /* the restart policy: fork AGAIN (after the backoff) */
     /* this service's budget is complete — advance to the next */
     inc r13d
     cmp r13d, r10d

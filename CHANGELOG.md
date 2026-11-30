@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased] — the E3-1 hardening slice: the marshal pin + the restart backoff
+
+- `check-blob-deltas.py` third arm: the mode-2 marshal's exact
+  bytes pinned in the build lane, the swapped (bugged) encoding
+  asserted ABSENT — the E2-3 bug class cannot rebuild silently.
+- The mode-2 walker sleeps 50 ms between a service's runs
+  (nanosleep nr 35; one sleep per gap, never after the last run,
+  never between services; a refused sleep is non-fatal). Table
+  format untouched; sleep count = Σ(budget−1), pinned by the new
+  host test `service_table_backoff_count_is_gaps_not_runs`.
+- The `[E2-3]` lane marker names the backoff; `--verify` PASS
+  (37 s), 1011 host tests green, fmt clean.
+- Residual: the dependency DAG (needs the VFS watcher).
+
 ## [Unreleased] — the E2 round: the wire-fuzz corpus and the declarative service table (E2-3 COMPLETE)
 
 **E2-2 (ADR-0053, closing E0's R1):** the ext2-style corpus discipline

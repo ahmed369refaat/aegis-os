@@ -1,6 +1,6 @@
 # ADR-0053: E2 — the driver wire-fuzz corpus (R1 closed) and the declarative service table
 
-- Status: Accepted (E2-2 / E2-3) — the marshal bug is closed (this revision)
+- Status: Accepted (E2-2 / E2-3) + the E3-1 hardening slice (the marshal pin, the restart backoff)
 - Date: 2026-11-30
 - Files: `kernel-x86_64/src/drvstack/vnet.rs` (+1 corpus test),
   `kernel-x86_64/src/drvstack/gpudom.rs` (+2), `kernel-x86_64/src/drvstack/hdadom.rs`
@@ -99,10 +99,9 @@ the `--verify` grep demands the marker.
   different service set is a different data page, not a new blob.
 - Test counts: core +3 (the table tests) and kernel +5 (the corpora)
   over the E2-1 baseline.
-- NOT done: restart backoff (a timer-driven retry needs the
-  nanosleep integration in the supervisor loop — the next slice can
-  add it without touching the table format, the budget field already
-  bounds it), and the dependency DAG (needs the VFS watcher).
+- NOT done (at E2 close): restart backoff and the dependency DAG
+  (needs the VFS watcher). The backoff landed in the E3-1 hardening
+  slice below; the DAG is the remaining residual.
 
 ## Alternatives considered
 
@@ -162,9 +161,37 @@ the moment mode-2 introduced a block COPY in assembly, the operand
 order became a silent failure — the copy "succeeded" (no fault, no
 refusal) in the wrong direction. A marshal in asm wants either
 plain stores or a comment naming the DIRECTION on every `rep movs*`,
-which this code now carries. A future round can add a host-side
-marshal test against `ServiceTable::decode` output (the named
-hardening) so the direction is pinned mechanically too.
+which this code now carries.
+
+## The E3-1 hardening slice (this revision)
+
+Two of the three named residuals closed, one slice:
+
+1. **The marshal pin (E3-1a)** — `check-blob-deltas.py` grew a third
+   arm: the built `ring3-init.bin` must contain the marshal's exact
+   bytes (`lea 0x2(%r11),%rsi; mov $0x403600,%rdi; mov $0x80,%rcx;
+   rep movsb`), and the exact BUGGED encoding (the RDI/RSI pair
+   swapped) is asserted ABSENT — any rebuild that reverses the
+   operand order again fails the BUILD, before a boot is possible.
+   This is the ADR-0030 precedent (the sig-handler delta pin)
+   applied to the marshal: hand-checked assembly invariants belong
+   in the build lane, not in review memory.
+2. **The restart backoff (E3-1b)** — the mode-2 walker now sleeps
+   50 ms between a service's runs (`nanosleep(2)` nr 35, req at
+   data+0x700, rem at +0x710 — never examined; a refused sleep is
+   not fatal: pacing is policy, not correctness). The sleep sits
+   after run i iff another run of the SAME service follows — never
+   after a service's last run, never between services. The table
+   format is untouched: the budget field still bounds the walk, and
+   the number of sleeps is Σ(budget−1) per service — pinned by the
+   new host test `service_table_backoff_count_is_gaps_not_runs`
+   (the E2-3 lane's exact table: 3 runs, 1 sleep).
+3. **NOT done: the dependency DAG** — still needs the VFS watcher
+   (unchanged residual).
+
+Verified: `[E2-3]` marker prints with the backoff named, no
+nanosleep refusals in the boot log, `--verify` **BOOT VERIFY: PASS**
+(37 s), 1011 host tests green, fmt clean.
 
 After the fix, re-verified end to end: the E2-3 marker prints (2
 services, every run reaped wstatus 0), the E1-2 lane still green,

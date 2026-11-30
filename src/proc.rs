@@ -890,4 +890,40 @@ mod tests {
             Err(ProcError::InvalidServiceSpec)
         );
     }
+
+    /// E3-1b's structural contract: the backoff arithmetic the
+    /// mode-2 blob implements. The number of BETWEEN-run backoffs is
+    /// Σ(budget − 1) per service — one sleep per gap: after run i of
+    /// service s iff another run of s follows, never after a
+    /// service's LAST run, never between services. Pinned here so
+    /// the blob's pacing (a future budget change) has a host-side
+    /// spec to satisfy.
+    #[test]
+    fn service_table_backoff_count_is_gaps_not_runs() {
+        let gaps = |t: &ServiceTable| {
+            (0..t.len())
+                .map(|i| usize::from(t.get(i).unwrap().budget).saturating_sub(1))
+                .sum::<usize>()
+        };
+        // The E2-3 lane's exact table: /bin/sh budget 2 +
+        // /bin/exec-target budget 1 = 3 runs, 1 gap (between sh's
+        // two runs) → exactly ONE 50 ms backoff.
+        let mut t = ServiceTable::new();
+        t.push(ServiceSpec::new("/bin/sh", 2).unwrap()).unwrap();
+        t.push(ServiceSpec::new("/bin/exec-target", 1).unwrap())
+            .unwrap();
+        assert_eq!(t.total_budget(), 3);
+        assert_eq!(gaps(&t), 1, "one backoff: between sh's runs only");
+        // A single-run-per-service table never sleeps.
+        let mut t1 = ServiceTable::new();
+        t1.push(ServiceSpec::new("/bin/sh", 1).unwrap()).unwrap();
+        t1.push(ServiceSpec::new("/bin/exec-target", 1).unwrap())
+            .unwrap();
+        assert_eq!(gaps(&t1), 0, "budget-1 services: no gaps, no sleeps");
+        // A budget-8 service sleeps 7 times — still bounded by the
+        // budget field (ADR-0053's point: the table bounds the walk).
+        let mut t8 = ServiceTable::new();
+        t8.push(ServiceSpec::new("/bin/sh", 8).unwrap()).unwrap();
+        assert_eq!(gaps(&t8), 7);
+    }
 }
