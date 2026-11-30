@@ -1141,4 +1141,137 @@ mod tests {
         assert_eq!(crate::virtio::read_u16_pa(phys.pa(4096) + 4 + 2 * 3), 7);
         assert_eq!(crate::virtio::read_u16_pa(phys.pa(4096) + 2), 4);
     }
+
+    /// E2-2 (ADR-0053, closing E0's R1 residual): the vnet wire
+    /// corpus — 6000 hostile draws across the four wire surfaces this
+    /// driver owns. The contract per surface:
+    /// - PUBLISH: 1500 free-running idx values (including the exact
+    ///   u16 wrap edge) × arbitrary head descriptors — the slot lands
+    ///   at `idx % qsize` and holds the head VERBATIM, the idx
+    ///   advances by exactly one, and NOTHING outside the avail ring
+    ///   moves (a neighbor-page guard pins it).
+    /// - VALIDATE: 1500 hostile completions — every id beyond qsize,
+    ///   wrong head, or over-long len is the TYPED refusal; every
+    ///   accepted (id, len) satisfies the bounds.
+    /// - NEGOTIATE: 1500 random feature-word pairs — refusal without
+    ///   VERSION_1 or ACCESS_PLATFORM, and `negotiated.high` is the
+    ///   exact intersection otherwise (no bit the device did not
+    ///   offer can ride in).
+    /// - USED-READ: 1500 hostile used-entry words — the id/len reads
+    ///   answer exactly the planted dwords (field isolation: the two
+    ///   reads cannot smear into each other).
+    #[test]
+    fn vnet_wire_corpus_never_panics_and_every_answer_is_bounded() {
+        use crate::drvstack::testharness::{FakePhys, XorShift};
+        use crate::virtio as v;
+
+        // ── PUBLISH: 1500 hostile rounds over a qsize-4 ring ──
+        let phys = FakePhys::new(4);
+        let avail_pa = phys.pa(4096);
+        let guard_pa = phys.pa(8192 + 4);
+        let q = NetQueue {
+            qsize: 4,
+            notify_off: 0,
+            desc_pa: phys.pa(0),
+            avail_pa,
+            used_pa: phys.pa(8192),
+        };
+        let mut rng = XorShift(0x5EED_5EED_0000_0001);
+        for round in 0..1500u32 {
+            let idx = if round % 250 == 249 {
+                u16::MAX // the exact wrap edge, periodically
+            } else {
+                (rng.next() & 0xFFFF) as u16
+            };
+            let head = (rng.next() & 0xFFFF) as u16;
+            v::write_u16_pa(avail_pa + 2, idx);
+            crate::memops::write_u32(guard_pa, 0xFFFF_FFFF);
+            let next = net_publish(&q, head);
+            assert_eq!(next, idx.wrapping_add(1), "the idx advances by exactly one");
+            let slot = v::read_u16_pa(v::avail_slot_addr(avail_pa, idx % 4));
+            assert_eq!(slot, head, "the slot holds the head verbatim");
+            assert_eq!(
+                crate::memops::read_u32(guard_pa),
+                0xFFFF_FFFF,
+                "the neighbor page is untouched"
+            );
+        }
+
+        // ── VALIDATE: 1500 hostile completions against a qsize-256
+        // ring with head 0 and buffer 529 (the blk lane's bound) ──
+        let mut rng = XorShift(0x5EED_5EED_0000_0002);
+        let phys2 = FakePhys::new(1);
+        let used = phys2.pa(0);
+        let mut accepted = 0u32;
+        let mut refused = 0u32;
+        for _ in 0..1500u32 {
+            let id = match rng.next() % 6 {
+                0 => 0, // the honest head, often
+                1 => (rng.next() & 0xFFFF) as u32,
+                2 => 256, // the exact qsize boundary
+                3 => rng.next() as u32,
+                4 => u32::MAX,
+                _ => 0,
+            };
+            let len = match rng.next() % 6 {
+                0 => (rng.next() as u32) % 530, // often in-bounds
+                1 => (rng.next() & 0xFFFF) as u32,
+                2 => rng.next() as u32,
+                3 => 529, // the exact buffer bound
+                4 => u32::MAX,
+                _ => 512, // the honest length, often
+            };
+            crate::memops::write_u32(used + 4, id);
+            crate::memops::write_u32(used + 8, len);
+            match v::validate_used(used, 0, 256, 0, 529) {
+                Ok((aid, alen)) => {
+                    assert_eq!(aid, 0);
+                    assert!(alen <= 529, "accepted length is bounded");
+                    accepted += 1;
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        // The corpus is non-degenerate both ways.
+        assert!(accepted > 0, "some hostile draws are honest completions");
+        assert!(refused > 0, "some hostile draws are refused");
+
+        // ── NEGOTIATE: 1500 random feature-word pairs ──
+        let mut rng = XorShift(0x5EED_5EED_0000_0003);
+        let mut negotiated_cnt = 0u32;
+        for _ in 0..1500u32 {
+            let low = rng.next() as u32;
+            let high = if rng.next() % 3 == 0 {
+                rng.next() as u32 | v::F1_VERSION_1 | v::F1_ACCESS_PLATFORM
+            } else {
+                rng.next() as u32 // usually missing a required bit
+            };
+            match v::negotiate_features(low, high) {
+                Ok(n) => {
+                    assert_eq!(n.high, high & (v::F1_VERSION_1 | v::F1_ACCESS_PLATFORM));
+                    assert_eq!(n.low, 0, "the driver wants nothing from the low word");
+                    negotiated_cnt += 1;
+                }
+                Err(why) => {
+                    // The refusal names the missing required bit.
+                    assert!(why.contains("VERSION_1") || why.contains("ACCESS_PLATFORM"));
+                }
+            }
+        }
+        assert!(negotiated_cnt > 0, "some rounds carried both required bits");
+
+        // ── USED-READ: 1500 hostile id/len dword pairs (field
+        // isolation: one 8-byte entry, two 4-byte reads) ──
+        let mut rng = XorShift(0x5EED_5EED_0000_0004);
+        let phys3 = FakePhys::new(1);
+        let entry = phys3.pa(0);
+        for _ in 0..1500u32 {
+            let id = rng.next() as u32;
+            let len = rng.next() as u32;
+            crate::memops::write_u32(entry + 4, id);
+            crate::memops::write_u32(entry + 8, len);
+            assert_eq!(v::used_entry_id(entry, 0), id);
+            assert_eq!(v::used_entry_len(entry, 0), len);
+        }
+    }
 }

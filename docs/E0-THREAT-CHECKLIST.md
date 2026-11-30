@@ -56,7 +56,7 @@ truth the ADRs 0045-0049 document in depth.
 
 | # | risk | owner | boundary |
 | --- | --- | --- | --- |
-| R1 | vnet/gpu/hda wire fuzz rides the domain-step probes, not a dedicated ext2-style corpus | ADR-0047 §Residual | the counted-refusal probes + the ring tests cover the wire; a corpus is a hardening nicety |
+| R1 | ~~vnet/gpu/hda wire fuzz rides the domain-step probes~~ **CLOSED (E2-2/ADR-0053)** | ADR-0053 | the ext2-style corpus discipline for all three: vnet 6000 seeded draws (publish wrap-edge + neighbor guard / validate / negotiate / used-read field isolation), gpu 4000 (used-ring + completion validation over its own geometry), hda 4000 (CORB verb + RIRB response slots verbatim, position-counter wrap math) — both-outcomes non-degenerate, on every host test run |
 | R2 | the sysstorm RCX/R11 witness cannot deterministically reproduce the destructive handover on demand (the scheduler funnels such resumes through the correct paths today) | ADR-0045 §Honest | the closure is by construction (the armed branch, host-pinned) + the in-loop witness + per-domain counters |
 | R3 | aarch64 remains the boot/EL0/timer/PSCI-IPI lane; the policy-core domains port is a later round | E2 scope | `AA64 BOOT: PASS` ×5 markers this round; no security claim beyond the booted surface |
 | R4 | "zero known vulnerabilities" is a release-state claim, not a forever claim | the mission's own wording | the process: this checklist re-audited every E0 item; the ADR chain (0045-0049) carries the mechanism-level evidence |

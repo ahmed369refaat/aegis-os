@@ -455,3 +455,96 @@ pub(crate) fn gpudom_step<const N: usize>(
         );
     }
 }
+
+// ── E2-2/ADR-0053: the GPU wire corpus (host-side) ──────────────────
+// The ring-3 blob owns the live wire; the host side owns the wire
+// SHAPES it computes over: the used-ring completion the response
+// poll waits on, the response type/len extraction the report rides
+// on, and the negotiation's required bits. 4000 hostile draws.
+#[cfg(test)]
+mod wire_tests {
+    use crate::drvstack::testharness::{FakePhys, XorShift};
+    use crate::virtio as v;
+
+    /// The response poll's own arithmetic, as the blob performs it:
+    /// the poll waits for used.idx == issued, then reads the
+    /// completed entry's response type from the response buffer and
+    /// its length from the used entry. Host-side: the used-ring
+    /// read under hostile words is exact and panic-free, the type
+    /// dword is carried verbatim, and the chain indexing (idx-1
+    /// mod qsize) lands inside the ring for EVERY free-running idx.
+    #[test]
+    fn gpu_used_ring_corpus_is_exact_and_bounded() {
+        let phys = FakePhys::new(1);
+        let used = phys.pa(0);
+        let mut rng = XorShift(0x6D6D_6D6D_0000_0001);
+        for round in 0..2000u32 {
+            // the free-running used idx (the wrap edge periodically)
+            let idx = if round % 200 == 199 {
+                u16::MAX
+            } else {
+                (rng.next() & 0xFFFF) as u16
+            };
+            v::write_u16_pa(used + 2, idx);
+            // the completed entry: id + len, full-width hostile
+            let id = (rng.next() & 0xFFFF) as u32;
+            let len = match rng.next() % 4 {
+                0 => (rng.next() as u32) % 1025, // the response buffer's bound
+                1 => rng.next() as u32,
+                2 => u32::MAX,
+                _ => 24, // the honest 24-byte header, often
+            };
+            crate::memops::write_u32(used + 4 + 8 * u64::from(idx.wrapping_sub(1) % 8), id);
+            crate::memops::write_u32(used + 4 + 8 * u64::from(idx.wrapping_sub(1) % 8) + 4, len);
+            // the read is exact and never panics
+            assert_eq!(v::used_idx(used), idx);
+            let slot = idx.wrapping_sub(1) % 8;
+            assert_eq!(v::used_entry_id(used, slot), id);
+            assert_eq!(v::used_entry_len(used, slot), len);
+            // the chain index stays inside the 8-deep ring
+            assert!(slot < 8);
+        }
+    }
+
+    /// The completion validator over the GPU's own geometry (qsize 8,
+    /// head 0, the 1024-byte response buffer): every hostile id/len
+    /// is the typed refusal or an in-bounds acceptance — the exact
+    /// contract the blob's poll relies on when it trusts a response.
+    #[test]
+    fn gpu_completion_validation_corpus_refuses_typed_or_accepts_bounded() {
+        let phys = FakePhys::new(1);
+        let used = phys.pa(0);
+        let mut rng = XorShift(0x6D6D_6D6D_0000_0002);
+        let (mut ok, mut refused) = (0u32, 0u32);
+        for _ in 0..2000u32 {
+            let id = match rng.next() % 5 {
+                0 => 0,
+                1 => (rng.next() & 0xF) as u32, // inside qsize 8, wrong head
+                2 => 8,                         // the exact qsize boundary
+                3 => rng.next() as u32,
+                _ => 0,
+            };
+            let len = match rng.next() % 5 {
+                0 => (rng.next() as u32) % 1025,
+                1 => 1024, // the exact buffer bound
+                2 => rng.next() as u32,
+                3 => u32::MAX,
+                _ => 24,
+            };
+            crate::memops::write_u32(used + 4, id);
+            crate::memops::write_u32(used + 8, len);
+            match v::validate_used(used, 0, 8, 0, 1024) {
+                Ok((aid, alen)) => {
+                    assert_eq!(aid, 0);
+                    assert!(alen <= 1024);
+                    ok += 1;
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(
+            ok > 0 && refused > 0,
+            "non-degenerate both ways: {ok}/{refused}"
+        );
+    }
+}

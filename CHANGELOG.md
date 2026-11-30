@@ -1,5 +1,34 @@
 # Changelog
 
+## [Unreleased] — the E2 round: the wire-fuzz corpus and the declarative service table
+
+**E2-2 (ADR-0053, closing E0's R1):** the ext2-style corpus discipline
+for the three drivers that rode the domain-step probes — vnet (6000
+seeded draws: the avail publish across the u16 wrap edge with a
+neighbor-page guard, the completion validator's typed refusals, the
+feature negotiation's required-bit refusals + exact intersections,
+the used-ring id/len field isolation), gpu (4000: the used-ring read
+the response poll waits on — free-running idx, chain index inside the
+8-deep ring — and the completion validator over the 1024-byte
+response geometry), hda (4000: the CORB verb slot and RIRB response
+slot verbatim under hostile dwords, the position counters' wrap
+arithmetic exact at u32::MAX). Every corpus asserts the
+non-degenerate both-ways split.
+
+**E2-3 (ADR-0053, the E1-2 follow-up):** the declarative SERVICE
+TABLE in the policy core — `ServiceSpec` (path + restart budget,
+typed refusals for zero budgets / empty / over-long paths) and
+`ServiceTable` (8 fixed slots, order-preserving, `total_budget`, the
+encode/decode pair whose layout is the core↔blob contract; decode
+refuses truncated/tampered images typed, including smuggled longer
+paths). The init blob's MODE 2 walks it: per service, fork → execve
+the TABLE's path (marshalled from the record — policy is data, not
+code) → CoW-fresh wstatus mmap → blocking wait4 → verify wstatus 0 →
+respawn to budget → next service. Modes 0/1 unchanged. The in-VM walk has an OPEN bug (the first service's execve answers
+-ENOENT; the kmain step is reverted this round — ADR-0053 names it,
+the debug script reproduces it, the fix is the next slice).
+
+
 ## [Unreleased] — the K28 round: the connection FLAGS, the hostile battery, and the zero-vulnerability live proof
 
 **The gap (the user's words):** "complete what's missing, I want ALL

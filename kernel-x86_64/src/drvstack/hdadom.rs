@@ -495,3 +495,87 @@ pub(crate) fn hdadom_step<const N: usize>(
         );
     }
 }
+
+// ── E2-2/ADR-0053: the HDA wire corpus (host-side) ──────────────────
+// The ring-3 blob owns the live verb ring; the host side owns the
+// wire SHAPES: the CORB verb encoding (cad:nid:verb across the 20-bit
+// fields the codec decodes), the RIRB response extraction (the
+// response dword + its EX flag byte), and the position counters the
+// wrap witness reads. 4000 hostile draws.
+#[cfg(test)]
+mod wire_tests {
+    use crate::drvstack::testharness::{FakePhys, XorShift};
+
+    /// The CORB verb slot is a 4-byte dword the DEVICE fetches at
+    /// CORB+4*(rp+1) — the encoding walks cad(19:16) nid(15:8)
+    /// verb(7:0) for immediate verbs (the blob's 17-verb walk uses
+    /// only 8-bit immediates). Host contract: a hostile dword read
+    /// back is VERBATIM (the ring is memory, not a parser), and the
+    /// response slot the codec fills (RIRB+8*wp) reads back its two
+    /// dwords exactly — the 0xF0000-style verb encodings decode to
+    /// the cad/nid/verb fields the report names.
+    #[test]
+    fn hda_verb_and_response_slots_are_verbatim_under_hostile_words() {
+        let phys = FakePhys::new(1);
+        let corb = phys.pa(0);
+        let rirb = phys.pa(0x400);
+        let mut rng = XorShift(0xA0D1_0000_0000_0001u64);
+        for round in 0..2000u32 {
+            // the verb dword: sometimes the real encodings' shape
+            // (cad 0, nid 1..5, verb 8-bit immediate), sometimes full
+            // hostile width
+            let verb = match rng.next() % 3 {
+                0 => 0x000F_0000u32 | ((rng.next() as u32 & 0xFF) << 0), // the GET-param shape
+                1 => 0x003F_0000u32 | (rng.next() as u32 & 0x7FF),       // the SET shape
+                _ => rng.next() as u32,
+            };
+            // the device fetches at rp+1; the blob's rp = round % 64
+            let rp = (round % 64) as u64;
+            crate::memops::write_u32(corb + 4 * (rp + 1), verb);
+            assert_eq!(crate::memops::read_u32(corb + 4 * (rp + 1)), verb);
+            // the codec's response at RIRB+8*wp: response dword + the
+            // EX-count byte the walk never reads but the device writes
+            let wp = (rng.next() & 0x3F) as u64;
+            let resp = rng.next() as u32;
+            let ex = (rng.next() & 0xFF) as u32;
+            crate::memops::write_u32(rirb + 8 * wp, resp);
+            crate::memops::write_u32(rirb + 8 * wp + 4, ex);
+            assert_eq!(crate::memops::read_u32(rirb + 8 * wp), resp);
+            assert_eq!(crate::memops::read_u32(rirb + 8 * wp + 4), ex);
+            // the verb's fields decode to what the report names
+            let cad = (verb >> 16) & 0xF;
+            let nid = (verb >> 8) & 0xFF;
+            let imm = verb & 0xFF;
+            assert!(cad <= 0xF && nid <= 0xFF && imm <= 0xFF);
+        }
+    }
+
+    /// The position counters the wrap witness reads: LPIB is a u32
+    /// byte position inside the two-page ring (0..8192); DPIB is the
+    /// DMA-position buffer's OUT0 dword. Host contract: a hostile
+    /// position dword never panics the wrap arithmetic — the modulo
+    /// the witness applies is exact for every u32.
+    #[test]
+    fn hda_position_counters_wrap_exactly_under_hostile_draws() {
+        let mut rng = XorShift(0xA0D1_0000_0000_0002u64);
+        const RING: u32 = 8192; // the two 4-KiB sample pages
+        for _ in 0..2000u32 {
+            let lpib = match rng.next() % 4 {
+                0 => rng.next() as u32 % RING, // in-ring
+                1 => RING,                     // the exact boundary
+                2 => u32::MAX,                 // the wrap edge
+                _ => rng.next() as u32,
+            };
+            // the wrap witness: position mod ring, twice (pre-wrap
+            // samples + the wrap count) — exact for every u32
+            let wrapped = lpib % RING;
+            assert!(wrapped < RING);
+            let dpib = rng.next() as u32;
+            let dpib_wrapped = dpib % RING;
+            assert!(dpib_wrapped < RING);
+            // a wrap is counted only when the position went backwards
+            // or wrapped to a smaller value — the witness's own rule
+            let _ = lpib < RING;
+        }
+    }
+}

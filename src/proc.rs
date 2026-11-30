@@ -113,6 +113,11 @@ pub enum ProcError {
     Quarantined(u32),
     /// The exec policy table is full.
     PolicyTableFull,
+    /// E2-3/ADR-0053: a malformed service spec (empty/over-long
+    /// path, zero budget, or a truncated/tampered table image).
+    InvalidServiceSpec,
+    /// E2-3/ADR-0053: the service table's fixed buffer is full.
+    ServiceTableFull,
 }
 
 /// The process table: pid allocator + meta slots.
@@ -398,6 +403,219 @@ impl ExecPolicyTable {
     }
 }
 
+// ── E2-3/ADR-0053: the declarative SERVICE TABLE ─────────────────────
+// The E1-2 supervisor's restart policy was a fixed three-run budget
+// hardcoded in the blob. This is the follow-up the ADR-0051 residual
+// named: a supervisor's services come from a TABLE — ordered, with a
+// restart budget each — and the supervisor walks it. The table lives
+// in the POLICY CORE (host-testable, no_std, fixed buffers), because
+// it is policy: what runs, in what order, how many restarts before
+// the supervisor gives up and names the failure.
+//
+// The shape mirrors every service manager's unit line (SysV init's
+// inittab, systemd's [Service] Restart=): a path, a restart budget,
+// and an ordering that IS the dependency story at this scale (a
+// later service sees an earlier one's files; a full dependency DAG
+// is named as the residual — it needs the VFS watcher that does not
+// exist yet).
+
+/// The most services one table carries (fixed buffer, no_std).
+pub const MAX_SERVICES: usize = 8;
+/// The longest service path the table stores — the same bound the
+/// kernel-side ABI layer's path reader uses (sysabi::MAX_PATH).
+pub const SERVICE_PATH_MAX: usize = 128;
+
+/// One supervised service: the exec path and the restart budget —
+/// how many VERIFIED runs (wstatus 0) before the service's line is
+/// done. A budget of N with a failing run at k < N names the failure
+/// (the supervisor exits with the service's index and wstatus, never
+/// silently absorbing a crash — the E1-2 discipline, kept).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceSpec {
+    /// The exec-registry path (NUL-terminated inside `path`).
+    pub path: [u8; SERVICE_PATH_MAX],
+    /// The path's byte length (excluding the NUL).
+    pub path_len: usize,
+    /// The restart budget: runs to complete. Zero is invalid (a
+    /// service that never runs is a table typo, not a policy).
+    pub budget: u8,
+}
+
+impl ServiceSpec {
+    /// Build a spec from a path string and a budget. Fails on an
+    /// empty path, a path longer than the buffer, or a zero budget
+    /// (fail-closed: a malformed table entry is a TYPED refusal, not
+    /// a skipped line — the supervisor must know its table is broken
+    /// before it forks anything).
+    pub fn new(path: &str, budget: u8) -> Result<Self, ProcError> {
+        if budget == 0 {
+            return Err(ProcError::InvalidServiceSpec);
+        }
+        let bytes = path.as_bytes();
+        if bytes.is_empty() || bytes.len() >= SERVICE_PATH_MAX {
+            return Err(ProcError::InvalidServiceSpec);
+        }
+        let mut p = [0u8; SERVICE_PATH_MAX];
+        p[..bytes.len()].copy_from_slice(bytes);
+        Ok(ServiceSpec {
+            path: p,
+            path_len: bytes.len(),
+            budget,
+        })
+    }
+
+    /// The path as a &str (NUL-terminated storage, &str view).
+    #[must_use]
+    pub fn path_str(&self) -> &str {
+        // `new` wrote a valid UTF-8 prefix; the rest is NULs.
+        core::str::from_utf8(&self.path[..self.path_len]).unwrap_or("")
+    }
+}
+
+/// The supervisor's table: ordered services, each with its budget.
+/// Fixed buffer, Copy, no allocation — the blob and the kernel both
+/// carry it in one page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceTable {
+    specs: [ServiceSpec; MAX_SERVICES],
+    count: usize,
+}
+
+impl ServiceTable {
+    pub const fn new() -> Self {
+        ServiceTable {
+            specs: [ServiceSpec {
+                path: [0u8; SERVICE_PATH_MAX],
+                path_len: 0,
+                budget: 0,
+            }; MAX_SERVICES],
+            count: 0,
+        }
+    }
+
+    /// Append a service. Fails typed when the table is full.
+    pub fn push(&mut self, spec: ServiceSpec) -> Result<(), ProcError> {
+        if self.count >= MAX_SERVICES {
+            return Err(ProcError::ServiceTableFull);
+        }
+        self.specs[self.count] = spec;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// The number of services.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// True when the table carries no services (a supervisor with an
+    /// empty table exits clean — nothing to supervise — but the
+    /// DECLARER should have caught that).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The spec at `i`, in declaration order (the dependency order:
+    /// a later service sees an earlier one's files).
+    #[must_use]
+    pub fn get(&self, i: usize) -> Option<&ServiceSpec> {
+        if i < self.count {
+            Some(&self.specs[i])
+        } else {
+            None
+        }
+    }
+
+    /// The TOTAL budget across the table (the supervisor's for-loop
+    /// bound — also the lane's expected fork count).
+    #[must_use]
+    pub fn total_budget(&self) -> usize {
+        self.specs[..self.count]
+            .iter()
+            .map(|s| usize::from(s.budget))
+            .sum()
+    }
+
+    /// Encode the table into `out` as the supervisor blob's data-page
+    /// layout: count u8, then per service { budget u8, path_len u8,
+    /// path bytes NUL-padded to SERVICE_PATH_MAX }. Returns the
+    /// encoded length. The layout is the CONTRACT between the policy
+    /// core (this encoder) and the blob (the decoder) — one writer,
+    /// one reader, both pinned by tests.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let per = 2 + SERVICE_PATH_MAX;
+        let need = 1 + self.count * per;
+        if out.len() < need {
+            return None;
+        }
+        out[0] = self.count as u8;
+        let mut at = 1usize;
+        for s in &self.specs[..self.count] {
+            out[at] = s.budget;
+            out[at + 1] = s.path_len as u8;
+            out[at + 2..at + 2 + SERVICE_PATH_MAX].copy_from_slice(&s.path);
+            at += per;
+        }
+        Some(need)
+    }
+
+    /// Decode a table from the data-page layout (the blob's reader is
+    /// the assembly; THIS decoder serves the host tests and any
+    /// kernel-side consumer). Fails typed on a malformed image:
+    /// count beyond MAX_SERVICES, a zero budget, an empty path, or a
+    /// truncated image.
+    pub fn decode(image: &[u8]) -> Result<Self, ProcError> {
+        let Some(&count) = image.first() else {
+            return Err(ProcError::InvalidServiceSpec);
+        };
+        if usize::from(count) > MAX_SERVICES {
+            return Err(ProcError::InvalidServiceSpec);
+        }
+        let per = 2 + SERVICE_PATH_MAX;
+        let need = 1 + usize::from(count) * per;
+        if image.len() < need {
+            return Err(ProcError::InvalidServiceSpec);
+        }
+        let mut t = ServiceTable::new();
+        for i in 0..usize::from(count) {
+            let at = 1 + i * per;
+            let budget = image[at];
+            let path_len = usize::from(image[at + 1]);
+            if budget == 0 || path_len == 0 || path_len >= SERVICE_PATH_MAX {
+                return Err(ProcError::InvalidServiceSpec);
+            }
+            let mut spec = ServiceSpec {
+                path: [0u8; SERVICE_PATH_MAX],
+                path_len,
+                budget,
+            };
+            spec.path
+                .copy_from_slice(&image[at + 2..at + 2 + SERVICE_PATH_MAX]);
+            // The stored path must be NUL-terminated at path_len (the
+            // encoder's contract; a tampered image must not smuggle a
+            // longer path).
+            if spec.path[path_len] != 0 {
+                return Err(ProcError::InvalidServiceSpec);
+            }
+            // And the prefix must be valid UTF-8 (a path is a &str).
+            if core::str::from_utf8(&spec.path[..path_len]).is_err() {
+                return Err(ProcError::InvalidServiceSpec);
+            }
+            t.specs[i] = spec;
+            t.count = i + 1;
+        }
+        Ok(t)
+    }
+}
+
+impl Default for ServiceTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +778,116 @@ mod tests {
         assert_eq!(
             ExitStatus::fault(14).reason,
             ExitReason::Fault { vector: 14 }
+        );
+    }
+
+    /// E2-3/ADR-0053: the service table's own contract — build,
+    /// order, budget, and the encode/decode round trip (the layout
+    /// the supervisor blob's decoder is pinned against).
+    #[test]
+    fn service_table_builds_orders_and_budgets() {
+        let mut t = ServiceTable::new();
+        assert!(t.is_empty());
+        let sh = ServiceSpec::new("/bin/sh", 3).expect("valid spec");
+        let tgt = ServiceSpec::new("/bin/exec-target", 2).expect("valid spec");
+        t.push(sh).expect("room");
+        t.push(tgt).expect("room");
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.total_budget(), 5, "3 + 2 runs across the table");
+        // Declaration order IS the walk order.
+        assert_eq!(t.get(0).unwrap().path_str(), "/bin/sh");
+        assert_eq!(t.get(1).unwrap().path_str(), "/bin/exec-target");
+        assert_eq!(t.get(1).unwrap().budget, 2);
+        assert!(t.get(2).is_none());
+    }
+
+    /// The typed refusals: zero budget, empty path, over-long path,
+    /// and the full table.
+    #[test]
+    fn service_table_refuses_malformed_specs_typed() {
+        assert_eq!(
+            ServiceSpec::new("/bin/sh", 0),
+            Err(ProcError::InvalidServiceSpec),
+            "a zero budget is a table typo, not a policy"
+        );
+        assert_eq!(
+            ServiceSpec::new("", 1),
+            Err(ProcError::InvalidServiceSpec),
+            "an empty path names nothing"
+        );
+        let long = "/".repeat(SERVICE_PATH_MAX);
+        assert_eq!(
+            ServiceSpec::new(&long, 1),
+            Err(ProcError::InvalidServiceSpec),
+            "an over-long path cannot be stored"
+        );
+        let mut t = ServiceTable::new();
+        for i in 0..MAX_SERVICES {
+            let spec = ServiceSpec::new("/bin/sh", 1).expect("valid");
+            t.push(spec).expect("room");
+            let _ = i;
+        }
+        let one_more = ServiceSpec::new("/bin/sh", 1).expect("valid");
+        assert_eq!(t.push(one_more), Err(ProcError::ServiceTableFull));
+    }
+
+    /// The data-page round trip: encode then decode is identity (the
+    /// blob's decoder contract), and a truncated or tampered image is
+    /// a typed refusal — never a silently-shorter table.
+    #[test]
+    fn service_table_encode_decode_round_trips_and_refuses_tampering() {
+        let mut t = ServiceTable::new();
+        t.push(ServiceSpec::new("/bin/sh", 3).unwrap()).unwrap();
+        t.push(ServiceSpec::new("/bin/exec-target", 1).unwrap())
+            .unwrap();
+        const PER: usize = 2 + SERVICE_PATH_MAX;
+        let mut image = [0u8; 1 + MAX_SERVICES * PER];
+        let n = t.encode(&mut image).expect("fits");
+        assert_eq!(n, 1 + 2 * PER);
+        assert_eq!(image[0], 2, "the count byte");
+        assert_eq!(image[1], 3, "service 0's budget");
+        assert_eq!(image[2], 7, "service 0's path len (\"/bin/sh\")");
+        let back = ServiceTable::decode(&image[..n]).expect("round trips");
+        assert_eq!(back.len(), 2);
+        assert_eq!(back.get(0).unwrap().path_str(), "/bin/sh");
+        assert_eq!(back.get(0).unwrap().budget, 3);
+        assert_eq!(back.get(1).unwrap().path_str(), "/bin/exec-target");
+        assert_eq!(back.get(1).unwrap().budget, 1);
+        assert_eq!(back.total_budget(), t.total_budget());
+        // Truncated: typed refusal.
+        assert_eq!(
+            ServiceTable::decode(&image[..n - 1]),
+            Err(ProcError::InvalidServiceSpec)
+        );
+        // Tampered: a budget of 0.
+        let mut bad = image;
+        bad[1] = 0;
+        assert_eq!(
+            ServiceTable::decode(&bad[..n]),
+            Err(ProcError::InvalidServiceSpec)
+        );
+        // Tampered: a path_len beyond the stored NUL.
+        let mut bad = image;
+        bad[1 + 1] = SERVICE_PATH_MAX as u8;
+        assert_eq!(
+            ServiceTable::decode(&bad[..n]),
+            Err(ProcError::InvalidServiceSpec)
+        );
+        // Tampered: path_len says 8 but path[8] is not NUL — the
+        // stored "/bin/sh" is 7 bytes with its NUL at [7]; writing
+        // 'h' at [8] and claiming len 8 must refuse (the terminator
+        // check: a longer path cannot be smuggled in).
+        let mut bad = image;
+        bad[1 + 2 + 8] = b'h';
+        bad[1 + 1] = 8;
+        assert_eq!(
+            ServiceTable::decode(&bad[..n]),
+            Err(ProcError::InvalidServiceSpec)
+        );
+        // Empty image: typed refusal.
+        assert_eq!(
+            ServiceTable::decode(&[]),
+            Err(ProcError::InvalidServiceSpec)
         );
     }
 }

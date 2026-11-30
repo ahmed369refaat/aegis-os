@@ -38,6 +38,20 @@
 //! ABI: LINUX v1 (ADR-0003) — the supervisor declares it via
 //! set_domain_abi (fork children inherit it). nr in RAX; args in
 //! RDI, RSI, RDX, R10; RAX = result or -errno.
+//!
+//! E2-3 (the TABLE supervisor): mode 2 walks a DECLARATIVE service
+//! table the kernel plants on the data page (the policy core's
+//! `ServiceTable::encode`: count, then {budget, path_len, the
+//! NUL-padded path} per service at stride 130). The walk is the
+//! mode-1 cycle per service: fork → execve the TABLE's path →
+//! fresh-mmap wstatus (the CoW rule) → blocking wait4 → wstatus 0 →
+//! respawn to the budget → next service. The whole table verified
+//! then exit_group(0); failure exits 83..86 (the table malformed, a
+//! fork/mmap/wait failure), and a nonzero wstatus names the service
+//! and its wstatus in one number (210 + index*10 + wstatus>>8). The
+//! mode-2 exec child marshals the path from the record (data+0x100)
+//! and builds argv itself — the table, not a hardcoded string, is
+//! what runs.
 #![no_std]
 
 use core::arch::global_asm;
@@ -53,6 +67,8 @@ _ring3_start:
     movzx eax, byte ptr [0x00403000]
     cmp eax, 1
     je 60f                         /* mode 1: the service supervisor */
+    cmp eax, 2
+    je 65f                         /* mode 2: the TABLE supervisor (E2-3) */
     /* mode 0: the original Phase-7 proof, unchanged */
     mov eax, 57                       /* fork() — nr 57: child A */
     syscall
@@ -353,6 +369,131 @@ _ring3_start:
 82: mov eax, 231
     mov edi, 82                       /* mode 1: the wait4 answered an
                                           errno that is not ECHILD */
+    syscall
+
+    /* ── E2-3 mode 2: the TABLE supervisor ──
+       PID 1 walks a DECLARATIVE service table planted on its data
+       page by the kernel (the policy core's ServiceTable::encode —
+       the layout the host tests pin): byte 0 = count, then per
+       service: budget at +0, path_len at +1, the NUL-padded path at
+       +2, stride 130. For each service, fork, the exec child execve's the
+       TABLE's path (not a hardcoded string) → the parent mmaps a
+       FRESH wstatus target (the CoW rule, per cycle) → blocking
+       wait4 reaps → wstatus 0 verified → respawn until the budget.
+       The whole run: every service's every run verified, then
+       exit_group(0). Failure exits 83..86 (mode 2's own range):
+       83 the table is malformed (count 0 or beyond 8), 84 a fork
+       refused, 85 a wstatus mmap failed, 86 a wait4 errno that is
+       not ECHILD. A nonzero wstatus names the service and wstatus:
+       exit 210 + service_index*10 + (wstatus >> 8) — the 2xx range
+       stays clear of mode 0's 1xx and mode 1's 200+namer. */
+65: xor r13d, r13d                 /* r13: the service index (0..count-1) */
+    /* the table's header: count at data+1 (the mode byte is +0) */
+    movzx eax, byte ptr [0x00403001]
+    test eax, eax
+    jz 83f                            /* an empty table is malformed */
+    cmp eax, 8
+    ja 83f                            /* beyond MAX_SERVICES */
+    mov r10d, eax                     /* r10: the service count */
+    /* r11: the service record's base = data + 1 + index*130 */
+    mov r11, 0x00403002
+67: /* ── one service: r11 points at its record ── */
+    xor r12d, r12d                 /* r12: the run counter (0..budget-1) */
+    movzx ebx, byte ptr [r11]         /* the budget */
+    test ebx, ebx
+    jz 83f                            /* a zero budget is malformed */
+    /* copy the path into the exec area at data+0x100 (the record's
+       NUL-padded 128 bytes are already a C string in place — but the
+       exec child needs argv built too, so marshal here: path at
+       data+0x100, argv[0] pointing at it) */
+    lea rdi, [r11 + 2]                /* the record's path bytes */
+    mov rsi, 0x00403600               /* the exec path area (past the table image: encode occupies 0x403001..0x403106 for 8 services max; 0x403600 is clear) */
+    mov rcx, 128
+    rep movsb
+68: /* ── one run: fork the service ── */
+    mov eax, 57                       /* fork() — nr 57 */
+    syscall
+    test rax, rax
+    js 84f                            /* the fork refused */
+    jz 72f                            /* rax == 0: the exec child */
+    /* the wstatus target: a fresh mmap AFTER the fork (the CoW rule
+       — the run counter rides r12 across cycles) */
+    mov eax, 9                        /* mmap(0, 4096, RW, 0x22) */
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 0x22
+    syscall
+    cmp rax, 0x1000
+    jl 85f                            /* the wstatus mmap failed */
+    mov r14, rax
+69: mov eax, 61                       /* wait4(-1, ws, 0, 0) — blocks */
+    mov rdi, -1
+    mov rsi, r14
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    cmp rax, -10                      /* ECHILD: this run drained */
+    je 70f
+    cmp rax, 3
+    jl 86f                            /* an errno that is not ECHILD */
+    jmp 69b                           /* reap until ECHILD */
+70: cmp dword ptr [r14], 0            /* the run's wstatus must be 0 */
+    jne 73f                           /* nonzero: mode 2's namer */
+    inc r12d                          /* one more VERIFIED run */
+    cmp r12d, ebx
+    jl 68b                            /* the restart policy: fork AGAIN */
+    /* this service's budget is complete — advance to the next */
+    inc r13d
+    cmp r13d, r10d
+    jge 74f                           /* the table is done */
+    add r11, 130                      /* the next record */
+    jmp 67b
+74: mov eax, 231                      /* exit_group(0): the whole table
+                                          walked, every run verified */
+    xor edi, edi
+    syscall
+
+73: /* mode 2's wstatus namer: 210 + index*10 + (wstatus >> 8) */
+    mov ecx, dword ptr [r14]
+    shr ecx, 8
+    mov eax, r13d
+    imul eax, eax, 10
+    add eax, 210
+    add ecx, eax
+    mov eax, 231
+    mov edi, ecx
+    syscall
+
+72: /* the exec child: argv[0] points at the marshalled path (data
+       +0x600), argv[1] = NULL; execve the TABLE's path */
+    mov qword ptr [0x00403680], 0x00403600 /* argv[0] -> the path */
+    mov qword ptr [0x00403688], 0          /* argv[1] = NULL */
+    mov eax, 59                       /* execve(path, argv, NULL) */
+    mov rdi, 0x00403600
+    mov rsi, 0x00403680
+    xor edx, edx
+    syscall                           /* never returns on success */
+    /* execve refused — die NAMING the errno: 50 + |errno| */
+    mov rdi, 50
+    sub rdi, rax
+    mov eax, 231
+    syscall
+
+    /* ── mode 2's own failure exits (83..86) ── */
+83: mov eax, 231
+    mov edi, 83                       /* mode 2: the table is malformed
+                                          (count 0 / > 8 / zero budget) */
+    syscall
+84: mov eax, 231
+    mov edi, 84                       /* mode 2: a service fork refused */
+    syscall
+85: mov eax, 231
+    mov edi, 85                       /* mode 2: a wstatus mmap failed */
+    syscall
+86: mov eax, 231
+    mov edi, 86                       /* mode 2: a wait4 errno that is
+                                          not ECHILD */
     syscall
 "#,
 );
