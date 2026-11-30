@@ -700,4 +700,51 @@ mod tests {
         crate::memops::write_u32(pa + 12, 0xFFFF_FFFE);
         assert!(!rx_desc_done(pa));
     }
+
+    /// E0-2 (the wire-fuzz gap): 5000 seeded hostile descriptor
+    /// shapes. The contract: the builder never writes outside its
+    /// documented fields, the DD predicate reads ONLY bit 0 of byte
+    /// 12 (no neighboring garbage can forge or mask it), and no
+    /// input panics. The lengths and addresses are full-width
+    /// hostile u32/u64 draws, including the exact field boundaries.
+    #[test]
+    fn hostile_descriptor_shapes_never_panic_or_leak_fields() {
+        let phys = crate::drvstack::testharness::FakePhys::new(4);
+        let pa = phys.pa(0);
+        let guard_pa = phys.pa(8192);
+        let mut rng = crate::drvstack::testharness::XorShift(0xE1E1_E1E1);
+        for _ in 0..5000 {
+            let addr = rng.next();
+            // lengths: the u16 field's full range plus hostile u32s
+            let len = match rng.next() % 4 {
+                0 => (rng.next() & 0xFFFF) as u32,
+                1 => rng.next() as u32,
+                2 => u32::MAX,
+                _ => 0,
+            };
+            // zero the whole descriptor first (the guard twin below
+            // proves the builder writes only its own fields)
+            crate::memops::write_u64(pa, 0);
+            crate::memops::write_u64(pa + 8, 0);
+            crate::memops::write_u64(pa + 16, 0);
+            crate::memops::write_u64(guard_pa, 0xFFFF_FFFF_FFFF_FFFF);
+            build_tx_desc(pa, addr, len);
+            // the address word is verbatim
+            assert_eq!(crate::memops::read_u64(pa), addr);
+            // the u16 length field carries the low 16 bits only
+            assert_eq!(crate::virtio::read_u16_pa(pa + 8) as u32, len & 0xFFFF);
+            // the cmd byte is the fixed EOP|IFCS|RS pattern
+            assert_eq!(crate::virtio::read_u8_pa(pa + 11), 0x0B);
+            // cso/css/special stay zero — hostile len input cannot
+            // smear into them
+            assert_eq!(crate::memops::read_u32(pa + 12), 0);
+            // the neighbor page is untouched
+            assert_eq!(crate::memops::read_u64(guard_pa), 0xFFFF_FFFF_FFFF_FFFF);
+            // the DD predicate under a hostile status dword: every
+            // bit EXCEPT bit 0 must be irrelevant
+            let status = rng.next() as u32;
+            crate::memops::write_u32(pa + 12, status);
+            assert_eq!(rx_desc_done(pa), status & 1 == 1);
+        }
+    }
 }

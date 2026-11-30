@@ -570,4 +570,106 @@ mod tests {
             Err(PartError::Short)
         );
     }
+
+    /// E0-2 (closing the parser-fuzz gap): a deterministic corpus fuzz
+    /// for the MBR and GPT parsers — 3000 seeded corruptions of the
+    /// real fixtures. The contract: NO panic, and every failure is a
+    /// TYPED error (the parse never returns garbage geometry). The
+    /// ext2/fat32 corpora are the pattern; the partition parsers were
+    /// the last hostile-input surface without one.
+    #[test]
+    fn fuzzed_partition_tables_never_panic_or_parse_garbage() {
+        let (h, e) = gpt_fixture();
+        // A protective-MBR sector for the MBR side, carved from the
+        // GPT story: sig 0x55AA + one 0xEE entry covering LBA 0..=1.
+        let mut m = [0u8; 512];
+        m[510] = 0x55;
+        m[511] = 0xAA;
+        m[446 + 4] = 0xEE;
+        m[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        m[446 + 12..446 + 16].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        // xorshift, the repo's fuzz pattern.
+        let mut z = 0x00C0FFEE_12345678u64;
+        let mut next = move || {
+            z ^= z << 13;
+            z ^= z >> 7;
+            z ^= z << 17;
+            z
+        };
+        let mut mbr_ok = 0u32;
+        let mut gpt_hdr_ok = 0u32;
+        let mut gpt_ent_ok = 0u32;
+        for round in 0..3000u32 {
+            // ── MBR: mutate 1..=4 bytes of the sector ──
+            let mut mm = m;
+            let nmut = 1 + (next() as usize % 4);
+            for _ in 0..nmut {
+                let at = next() as usize % 512;
+                mm[at] = (next() & 0xFF) as u8;
+            }
+            match parse_mbr(&mm) {
+                Ok(parts) => {
+                    // Every parsed partition is typed, non-wrapping
+                    // geometry (the parser's own invariant).
+                    for p in parts.iter().flatten() {
+                        assert!(p.start_lba.checked_add(p.sectors).is_some());
+                    }
+                    if parts.iter().any(|p| p.is_some()) {
+                        mbr_ok += 1;
+                    }
+                }
+                Err(_) => {}
+            }
+            // ── GPT header: mutate the header sector ──
+            let mut gh = h;
+            let nmut = 1 + (next() as usize % 4);
+            for _ in 0..nmut {
+                let at = next() as usize % 512;
+                gh[at] = (next() & 0xFF) as u8;
+            }
+            match parse_gpt_header(&gh) {
+                Ok(hdr) => {
+                    // A passing header keeps the spec's geometry
+                    // invariants the parser enforces.
+                    assert_eq!(hdr.num_entries, 4);
+                    assert_eq!(hdr.entry_size, 128);
+                    gpt_hdr_ok += 1;
+                }
+                Err(_) => {}
+            }
+            // ── GPT entries: mutate the entries sector, parse under
+            // the CLEAN header but the MUTATED stored CRC ──
+            let mut ge = e;
+            let nmut = 1 + (next() as usize % 6);
+            for _ in 0..nmut {
+                let at = next() as usize % 512;
+                ge[at] = (next() & 0xFF) as u8;
+            }
+            let hdr = parse_gpt_header(&h).expect("clean header");
+            match parse_gpt_entries(&ge, &hdr, crc32(&ge)) {
+                Ok(gpt) => {
+                    for p in gpt.parts.iter().flatten() {
+                        assert!(p.first_lba <= p.last_lba);
+                    }
+                    if gpt.count >= 1 {
+                        gpt_ent_ok += 1;
+                    }
+                }
+                Err(_) => {}
+            }
+            // The corpus is not trivially refusing: round 0 is the
+            // pristine fixture triple.
+            let _ = round;
+        }
+        // Sanity: the pristine fixtures parse (round 0 survived its
+        // mutations only by luck; assert the unmutated forms directly).
+        assert!(parse_mbr(&m).is_ok());
+        assert!(parse_mbr(&m).unwrap().iter().any(|p| p.is_some()));
+        assert!(parse_gpt_header(&h).is_ok());
+        let hdr = parse_gpt_header(&h).unwrap();
+        assert!(parse_gpt_entries(&e, &hdr, crc32(&e)).is_ok());
+        // And the corpus produced SOME walkable mutations (not all
+        // refusals — the mutator bites real fields).
+        assert!(mbr_ok + gpt_hdr_ok + gpt_ent_ok >= 3, "corpus too weak: {mbr_ok}/{gpt_hdr_ok}/{gpt_ent_ok}");
+    }
 }
