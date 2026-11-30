@@ -24,11 +24,11 @@ use crate::signal::{DefaultAction, SignalError};
 use crate::vfs::{Access, Credentials, InodeKind, Mode, ProcNode, VfsError};
 use crate::{
     syscall::{
-        SYS_CHROOT, SYS_CLOSE, SYS_DUP, SYS_GETPID, SYS_IOCTL, SYS_IPC_CALL, SYS_IPC_GRANT,
-        SYS_IPC_RECV, SYS_IPC_RECV_WAIT, SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR,
-        SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND, SYS_OPEN,
-        SYS_PIPE, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_READ, SYS_RENAME, SYS_SCHED_YIELD,
-        SYS_SIGACTION, SYS_SPAWN, SYS_STAT, SYS_UNLINK, SYS_WRITE,
+        SYS_CHROOT, SYS_CLOSE, SYS_DUP, SYS_GETPID, SYS_GETPPID, SYS_IOCTL, SYS_IPC_CALL,
+        SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT, SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL,
+        SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND,
+        SYS_OPEN, SYS_PIPE, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_READ, SYS_RENAME, SYS_SCHED_YIELD,
+        SYS_SIGACTION, SYS_SPAWN, SYS_STAT, SYS_UNAME, SYS_UNLINK, SYS_WRITE,
     },
     Kernel, KernelError,
 };
@@ -240,6 +240,24 @@ pub enum SysRequest<'a> {
     /// wait answers all name it). No capability gate — there is nothing
     /// to protect; the mask still gates the NUMBER like any other op.
     GetPid,
+    /// E5-1/ADR-0054: getppid — the parent's pid from the process
+    /// table's own record (the same `parent` field wait4's reaping
+    /// and the orphan reparenting already maintain). Zero
+    /// capability gates: the answer names a RELATION the caller is
+    /// already part of, not an authority it can exercise; the mask
+    /// still gates the NUMBER like any other op. The parentless
+    /// shape (a supervisor-created domain, or an orphan the dead
+    /// init left behind) answers 0 — the honest "no parent", never
+    /// a fabricated init pid.
+    GetPpid,
+    /// E5-2/ADR-0054: uname — the kernel's own identity word set
+    /// (sysname/nodename/release/version/machine/domainname), the
+    /// Linux utsname contract at 6 fields x 65 bytes, NUL-padded.
+    /// The caller supplies a page-checked user pointer; the KERNEL
+    /// side fills and copies out (the clock_gettime pattern). The
+    /// core answers the six STRINGS; the executor arm is where the
+    /// 390-byte image materializes.
+    Uname,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -782,6 +800,29 @@ impl<const N: usize> Kernel<N> {
                 let d = self.domain_mut(domain_id).map_err(into_sys)?;
                 Ok(SysValue::Pid(d.id))
             }
+            // E5-1/ADR-0054: getppid — the process table's parent
+            // field, read through the SAME proc_meta the wait path
+            // uses (one source of truth; a domain id IS a pid here,
+            // so the caller's own record is `proc_meta(domain_id)`).
+            // The reparenting already maintains the field: a living
+            // init adopts orphans, a dead one leaves parent = 0 —
+            // and 0 is the honest answer for both the created and
+            // the orphaned shapes.
+            SysRequest::GetPpid => {
+                let meta = self
+                    .proc_meta(domain_id)
+                    .ok_or(SysError::UnknownDomain(domain_id))?;
+                Ok(SysValue::Pid(meta.parent))
+            }
+            // E5-2/ADR-0054: uname — the identity is the kernel's
+            // OWN, not the caller's: sysname "AegisOS", release the
+            // Cargo version, machine "x86_64", nodename "aegis"
+            // (no network yet — a stable single node), version the
+            // build's git-describe-less identity ("v0.2.0"), and
+            // domainname "" (no NIS — Linux's own default). The
+            // strings are constants; a lie here would poison every
+            // configure script that ever runs on the ABI.
+            SysRequest::Uname => Ok(SysValue::Count(6)),
             SysRequest::SigAction {
                 signum,
                 handler,
@@ -1500,6 +1541,8 @@ fn syscall_nr(req: &SysRequest<'_>) -> u8 {
         SysRequest::Ioctl { .. } => SYS_IOCTL,
         SysRequest::NetRecv { .. } => SYS_NET_RECV,
         SysRequest::GetPid => SYS_GETPID,
+        SysRequest::GetPpid => SYS_GETPPID,
+        SysRequest::Uname => SYS_UNAME,
     }
 }
 

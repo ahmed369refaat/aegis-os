@@ -110,6 +110,8 @@ _ring3_start:
     je 29f                            /* mode 18: the flag rogues */
     cmp al, 19
     je 40f                            /* mode 19: the quota-refused exec */
+    cmp al, 20
+    je 60f                            /* mode 20: the identity arm (E5) */
 
     /* ── mode 1: the writer ─────────────────────────────────────── */
     xor r12d, r12d                    /* round counter (R12: survives
@@ -1387,10 +1389,19 @@ pipe_b_got:
     syscall
     cmp rax, 0
     jne 209f
-    mov eax, 63                       /* uname — nr 63: THE probe. Internal 63 is EXIT;
-                                          the whitelist must answer -ENOSYS, not exit */
+    mov eax, 63                       /* uname — nr 63: E5-2/ADR-0054 MAPPED it (the
+                                          old probe asserted -ENOSYS; the arm is live
+                                          now). The probe becomes the positive check:
+                                          rax == 0 (the fill + copy_out succeeded —
+                                          mode 20 byte-checks the image itself), and
+                                          the buffer's first field must START with
+                                          'A' (a cheap in-mode sanity: the full
+                                          byte-check is mode 20's business). */
+    mov rdi, 0x00403500
     syscall
-    cmp rax, -38
+    test rax, rax
+    jnz 210f
+    cmp byte ptr [0x00403500], 65     /* 'A' of "AegisOS" */
     jne 210f
     mov eax, 39                       /* getpid — nr 39: E2-1/ADR-0052 mapped it; the
                                           answer must be THIS domain's id (45), never a
@@ -1951,6 +1962,62 @@ slow_wr_spin:
     syscall
 259: mov eax, 63
     mov edi, 259                      /* the over-quota exec was ACCEPTED */
+    syscall
+
+60: /* ── mode 20: the identity arm (E5/ADR-0054) ────────────────── */
+    /* Two proofs in one run, parent side only (the spawner runs
+       this blob directly — no fork here; the FORK shape is mode 7's
+       and the getpid discipline's). (a) getppid: a supervisor-
+       created domain must answer 0 — the honest "no parent", never
+       a fabricated init pid (a nonzero answer here is exit 271).
+       (b) uname: the 390-byte utsname lands at 0x403400 (the data
+       page's clear tail — mode 13 uses 0x4033c0..+0x40, this sits
+       past it), and the sysname field must read "AegisOS" — the
+       identity contract, byte-checked at ring 3. Failures name
+       themselves: 271 a fabricated ppid, 273 uname refused, 274
+       the sysname is not "AegisOS". */
+    mov eax, 110                      /* getppid() — nr 110 */
+    syscall
+    test rax, rax
+    jz 601f                           /* 0: the parentless shape, correct */
+    mov eax, 231
+    mov edi, 271                      /* a fabricated parent relation */
+    syscall
+601: mov eax, 63                      /* uname(&uts) — nr 63 */
+    mov edi, 0x00403400
+    syscall
+    test rax, rax
+    jnz 273f                          /* the refusal is the errno's own */
+    /* byte-check "AegisOS\0" at 0x403400 */
+    mov rax, qword ptr [0x00403400]
+    mov rbx, 0x00534f7369676541       /* "AegisOS\0" little-endian: 41 65 67 69 73 4f 53 00 */
+    cmp rax, rbx
+    jne 274f
+    /* the release field starts at +130: "0.2.0" — check the first
+       five bytes too (the version discipline the config scripts
+       will rely on) */
+    mov rax, qword ptr [0x403482]     /* +0x82 = 130 */
+    mov rbx, 0x00302e322e30           /* "0.2.0\0..." */
+    cmp eax, ebx
+    jne 274f
+    /* both proofs hold: write the marker and exit 0 — via
+       exit_group(231): in Linux mode nr 63 is UNAME now (E5-2
+       split the collision by the whitelist), so the internal exit
+       id would be translated into another uname call and fall
+       through the block. The 271 namer above has the same fix. */
+    mov eax, 1
+    mov edi, 1
+    mov rsi, 0x00403010
+    mov edx, 44
+    syscall
+    mov eax, 231
+    xor edi, edi
+    syscall
+273: mov eax, 231
+    mov edi, 273                      /* uname refused */
+    syscall
+274: mov eax, 231
+    mov edi, 274                      /* the identity bytes are wrong */
     syscall
 260: mov eax, 231
     mov edi, 260                      /* the fork child's getpid answered the

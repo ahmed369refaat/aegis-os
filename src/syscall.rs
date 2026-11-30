@@ -73,6 +73,8 @@ pub fn linux_nr_to_core(nr: u64) -> Option<u64> {
         161 => Some(SYS_CHROOT as u64), // chroot(2) — the cwd moves with the root
         259 => Some(SYS_LISTDIR as u64), // getdents64(2) — names NUL-separated, count returned
         39 => Some(SYS_GETPID as u64),  // getpid(2) — E2-1/ADR-0052: the caller's own pid
+        110 => Some(SYS_GETPPID as u64), // getppid(2) — E5-1/ADR-0054: the parent's pid
+        63 => Some(SYS_UNAME as u64),   // uname(2) — E5-2/ADR-0054: the utsname contract
         _ => None,                      // the whitelist's edge
     }
 }
@@ -212,6 +214,12 @@ pub const SYS_RENAME: u8 = 36;
 /// discipline the K22 rename lesson wrote down. Linux nr 39 maps here
 /// through the v1 whitelist.
 pub const SYS_GETPID: u8 = 37;
+/// E5-1/ADR-0054: getppid(2) — the parent's pid (0 = parentless).
+pub const SYS_GETPPID: u8 = 38;
+/// E5-2/ADR-0054: uname(2) — the utsname contract, written to a
+/// page-checked user buffer (the kernel side fills and copies out;
+/// this constant is the mask's number).
+pub const SYS_UNAME: u8 = 39;
 
 pub const SYS_EXIT: u8 = 63;
 
@@ -541,13 +549,16 @@ mod tests {
         // carry it.
         use crate::profile::package_manager_profile;
         let pm = package_manager_profile().syscalls;
-        assert_eq!(pm.count(), 11);
-        assert_eq!(pm.bits(), 0x8000_0035_0003_000f);
+        // E5: the identity arms (getppid 38, uname 39) joined every
+        // shipped profile — the PM knows its parent and its kernel
+        // like any other domain.
+        assert_eq!(pm.count(), 13);
+        assert_eq!(pm.bits(), 0x8000_00f5_0003_000f);
         let mut buf = [0u8; 192];
         assert_eq!(
             pm.arm_ids_csv(&mut buf),
-            "0,1,2,3,16,17,32,34,36,37,63",
-            "read/write/open/close/mkdir/unlink/listdir/stat/rename/getpid/exit"
+            "0,1,2,3,16,17,32,34,36,37,38,39,63",
+            "read/write/open/close/mkdir/unlink/listdir/stat/rename/getpid/getppid/uname/exit"
         );
         // The profile stays attenuated by the service surface it
         // derives from (the lane's MISMATCH guard reads the same
@@ -631,7 +642,12 @@ mod adr0003_tests {
     /// 39 — until E2-1/ADR-0052, the round the pid arm arrived.)
     #[test]
     fn linux_table_refuses_the_collisions() {
-        for nr in [4u64, 5, 12, 14, 32, 63, 64, 293, 1000, u64::MAX] {
+        // E5-2: 63 left this list — uname joined the mapped set
+        // (the collision with internal EXIT is split BY THE
+        // WHITELIST, pinned in the translate test); 110 left it too
+        // (getppid). The still-refused shapes: old stat/fstat, the
+        // sub-64 unmapped belt, and the out-of-range tail.
+        for nr in [4u64, 5, 12, 14, 32, 64, 293, 1000, u64::MAX] {
             assert_eq!(linux_nr_to_core(nr), None, "nr {nr} must not pass");
         }
     }

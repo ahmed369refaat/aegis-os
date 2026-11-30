@@ -2882,6 +2882,64 @@ mod tests {
         }
     }
 
+    /// E5-1/ADR-0054: getppid() — the parent's pid from the process
+    /// table's own record. Three shapes: the supervisor-created
+    /// domain (parentless: 0, the honest "no parent" — never a
+    /// fabricated init pid), the fork child (its parent IS the
+    /// forker — the same relation wait4's reaping consumes), and the
+    /// orphan (init dead, the reparenting left parent = 0).
+    #[test]
+    fn getppid_names_the_parent_relation() {
+        use crate::sys::{SysRequest, SysValue};
+        let mut k = Kernel::new();
+        k.create_domain_with(1, service_profile(), 0, 0, 0).unwrap();
+        // The supervisor-created domain: parentless -> 0.
+        assert_eq!(k.syscall(1, SysRequest::GetPpid), Ok(SysValue::Pid(0)));
+        // The fork child: the parent is the forker.
+        let child = k.fork_process(1).expect("fork");
+        assert_eq!(k.syscall(child, SysRequest::GetPpid), Ok(SysValue::Pid(1)));
+        // The parent's own answer is unchanged by forking.
+        assert_eq!(k.syscall(1, SysRequest::GetPpid), Ok(SysValue::Pid(0)));
+        // A grandchild: two levels deep, the relation composes.
+        let grand = k.fork_process(child).expect("fork");
+        assert_eq!(
+            k.syscall(grand, SysRequest::GetPpid),
+            Ok(SysValue::Pid(child))
+        );
+        // The mask gate: a profile without the arm refuses before
+        // the executor (the arm rides every SHIPPED profile — this
+        // hand-built one proves the gate still owns the number).
+        let mut bare = service_profile();
+        bare.syscalls = crate::syscall::SyscallMask::from_bits(1u64 << crate::syscall::SYS_EXIT);
+        k.create_domain_with(9, bare, 0, 0, 0).unwrap();
+        assert_eq!(
+            k.syscall(9, SysRequest::GetPpid),
+            Err(crate::sys::SysError::Masked(crate::syscall::SYS_GETPPID))
+        );
+    }
+
+    /// E5-2/ADR-0054: uname — the executor answers the field COUNT
+    /// (6); the 390-byte image materializes on the KERNEL side (the
+    /// clock_gettime pattern — the core hands back the constant, the
+    /// arm copies the strings). The mask gate owns the number like
+    /// every other op.
+    #[test]
+    fn uname_answers_the_identity_contract() {
+        use crate::sys::{SysRequest, SysValue};
+        let mut k = Kernel::new();
+        k.create_domain_with(1, service_profile(), 0, 0, 0).unwrap();
+        assert_eq!(k.syscall(1, SysRequest::Uname), Ok(SysValue::Count(6)));
+        // The mask gate: without the arm, Masked (the number is the
+        // gate's business, the strings are the kernel's).
+        let mut bare = service_profile();
+        bare.syscalls = crate::syscall::SyscallMask::from_bits(1u64 << crate::syscall::SYS_EXIT);
+        k.create_domain_with(9, bare, 0, 0, 0).unwrap();
+        assert_eq!(
+            k.syscall(9, SysRequest::Uname),
+            Err(crate::sys::SysError::Masked(crate::syscall::SYS_UNAME))
+        );
+    }
+
     /// K21: rename(from, to) — the atomic re-parent (the package
     /// manager's commit step). Identity survives (same inode id +
     /// generation — the fd stays valid, exactly the POSIX contract);

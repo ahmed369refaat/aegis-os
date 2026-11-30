@@ -1134,6 +1134,8 @@ if [ "$MODE" = "verify" ]; then
   # E4-1: the dependency DAG — declared out of order, reordered by
   # the policy core, the walk order proved.
   grep -qF "[E4-1] table-dag: declared out of order (target→shell), reordered by the policy core, the walk order proved" "$LOG" || { echo "VERIFY FAIL: E4-1 table-dag marker missing"; ok=0; }
+  # E5: the identity arms — getppid's honest 0 and uname's bytes.
+  grep -qF "[E5] identity: getppid(110) answered 0" "$LOG" || { echo "VERIFY FAIL: E5 identity marker missing"; ok=0; }
   # Slice 4: the exec'd image's OWN serial marker — printed by the
   # ELF's code through the SURVIVING fd-1 console alias (fds cross
   # exec by design, ADR-0022 D4), parsed by the loader, mapped at its

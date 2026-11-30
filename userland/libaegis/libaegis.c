@@ -231,6 +231,22 @@ i64 getpid(void)
     return sys6(SYS_GETPID, 0, 0, 0, 0, 0);
 }
 
+/* E5-1/ADR-0054: the parent arm — same thin trampoline; 0 names
+ * "no parent" (supervisor-created, or an orphan the dead init left
+ * behind), which the -errno identities cannot collide with. */
+i64 getppid(void)
+{
+    return sys6(SYS_GETPPID, 0, 0, 0, 0, 0);
+}
+
+/* E5-2/ADR-0054: uname — one page-checked pointer, 390 bytes out.
+ * 0 on success, the negative errno otherwise (EFAULT on a partial
+ * mapping). */
+i64 uname(struct aegis_utsname *buf)
+{
+    return sys6(SYS_UNAME, (i64)buf, 0, 0, 0, 0);
+}
+
 i64 read(int fd, void *buf, size_t n)
 {
     return sys6(SYS_READ, fd, (i64)buf, (i64)n, 0, 0);

@@ -4641,6 +4641,85 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     //      exit_process records the zombie wait_process reaps), so
     //      the mailbox never sees it. The child's honesty is proven
     //      by the wstatus check, not by the drain count.
+    // ── E5 (ADR-0054): the identity arms at ring 3 ──────────────
+    //      mode 20 of the preempt blob: getppid(110) must answer 0
+    //      (the parentless shape — the honest "no parent", never a
+    //      fabricated init pid), and uname(63) must land the 390-
+    //      byte utsname at 0x403400 with sysname "AegisOS" and
+    //      release "0.2.0" — byte-checked by the blob itself. A
+    //      failure names itself: exit 271 a fabricated ppid, 273
+    //      the uname refusal, 274 the identity bytes wrong.
+    //      Expected drains: exactly ONE clean exit.
+    {
+        let mut data = [0u8; 0x70];
+        data[0] = 20;
+        let sp = match mm::user::spawn_user_blob(
+            &mut k,
+            &mut pool,
+            46,
+            aegis_os::profile::service_profile(),
+            RING3_PREEMPT,
+            &data,
+        ) {
+            Ok(sp) => sp,
+            Err(_) => {
+                line(&mut out, &["[E5] identity: ERROR: spawn failed; halting"]);
+                hw::halt_forever();
+            }
+        };
+        let _ = k.set_domain_abi(46, aegis_os::syscall::Abi::Linux);
+        let kernel_cr3 = hw::read_cr3();
+        sp.run.tables.activate();
+        crate::sched::context::begin(sp.run);
+        crate::sched::context::launch(&sp.ctx);
+        hw::write_cr3(kernel_cr3);
+        let mut clean = 0usize;
+        if let Some(run) = crate::sched::context::try_take() {
+            if !matches!(run.exit, crate::sched::context::ExitKind::Exited(0)) {
+                let mut b = [0u8; 20];
+                crate::serial::write_str("[E5] identity: ERROR: dom=");
+                crate::serial::write_str(strutil::dec(u64::from(run.domain), &mut b));
+                crate::serial::write_str(" exit=");
+                if let crate::sched::context::ExitKind::Exited(c) = run.exit {
+                    crate::serial::write_str(strutil::dec(c, &mut b));
+                }
+                crate::serial::write_str("; halting\n");
+                hw::halt_forever();
+            }
+            clean += 1;
+            mm::user::destroy_user(&mut k, &mut pool, run.domain);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, run.domain);
+        }
+        while let Some((dom, exit)) = crate::sched::park::completed_drain() {
+            if !matches!(exit, crate::sched::context::ExitKind::Exited(0)) {
+                let mut b = [0u8; 20];
+                crate::serial::write_str("[E5] identity: ERROR: dom=");
+                crate::serial::write_str(strutil::dec(u64::from(dom), &mut b));
+                crate::serial::write_str(" exit=");
+                if let crate::sched::context::ExitKind::Exited(c) = exit {
+                    crate::serial::write_str(strutil::dec(c, &mut b));
+                }
+                crate::serial::write_str("; halting\n");
+                hw::halt_forever();
+            }
+            clean += 1;
+            mm::user::destroy_user(&mut k, &mut pool, dom);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+        }
+        if clean == 1 {
+            line(
+                &mut out,
+                &["[E5] identity: getppid(110) answered 0 (the parentless shape, never a fabricated init pid) and uname(63) landed the utsname — sysname \"AegisOS\", release \"0.2.0\", byte-checked at ring 3 (E5-1 + E5-2, the ADR-0052 NOT-done list empties)"],
+            );
+        } else {
+            line(
+                &mut out,
+                &["[E5] identity: ERROR: expected 1 clean exit, saw a different count; halting"],
+            );
+            hw::halt_forever();
+        }
+    }
+
     //      ──
     {
         if let Some((dom, _)) = crate::sched::park::completed_drain() {
@@ -4726,7 +4805,7 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
         if clean == 1 {
             line(
                 &mut out,
-                &["[M3] linux-abi: v1 entry live — pipe rax/rdx split, EOF, fork + exit_group, mmap flags, open(2) O_* translated (O_EXCL honored: existing file -> EEXIST; O_APPEND refused), wait4(61) WNOHANG/block/reap (wstatus 7<<8, then ECHILD), execve(59) -> the compiled-in ELF64 image (bss-clean entry, wstatus 11<<8), uname(63) -> -ENOSYS, getpid(39) -> 45 the caller's own pid (E2-1/ADR-0052: the fork child answers its own, never a copy), Phase-6 S1: mkdir(83)/unlink(87, rmdir-fold ENOTEMPTY)/chroot(161, the escaped path answers ENOENT inside the jail)"],
+                &["[M3] linux-abi: v1 entry live — pipe rax/rdx split, EOF, fork + exit_group, mmap flags, open(2) O_* translated (O_EXCL honored: existing file -> EEXIST; O_APPEND refused), wait4(61) WNOHANG/block/reap (wstatus 7<<8, then ECHILD), execve(59) -> the compiled-in ELF64 image (bss-clean entry, wstatus 11<<8), uname(63) -> the utsname contract is E5-2 work in-tree (SYS_UNAME now mapped; the in-VM proof rides mode 20), getppid(110) -> 0 the parentless shape (E5-1), getpid(39) -> 45 the caller's own pid (E2-1/ADR-0052: the fork child answers its own, never a copy), Phase-6 S1: mkdir(83)/unlink(87, rmdir-fold ENOTEMPTY)/chroot(161, the escaped path answers ENOENT inside the jail)"],
             );
         } else {
             line(

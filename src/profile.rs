@@ -17,11 +17,11 @@
 use crate::capability::Rights;
 use crate::syscall::{
     SyscallMask, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_CLOSE, SYS_DEVREG, SYS_DUP, SYS_EXEC, SYS_EXIT,
-    SYS_FORK, SYS_GETPID, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT,
-    SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP,
-    SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND, SYS_OPEN, SYS_PIPE, SYS_PIPE_READ, SYS_PIPE_WRITE,
-    SYS_READ, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGACTION, SYS_STAT, SYS_UNLINK, SYS_WAIT,
-    SYS_WRITE,
+    SYS_FORK, SYS_GETPID, SYS_GETPPID, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV,
+    SYS_IPC_RECV_WAIT, SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP,
+    SYS_MUNMAP, SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND, SYS_OPEN, SYS_PIPE, SYS_PIPE_READ,
+    SYS_PIPE_WRITE, SYS_READ, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGACTION, SYS_STAT, SYS_UNAME,
+    SYS_UNLINK, SYS_WAIT, SYS_WRITE,
 };
 
 /// The surface a domain of this class keeps while *degraded* (the
@@ -171,7 +171,9 @@ pub const fn service_profile() -> DomainProfile {
                 | (1u64 << SYS_CLOCK_GETTIME)
                 | (1u64 << SYS_SIGACTION)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         // Degraded service: existing local I/O and IPC stay; every path
         // that opens NEW resources (open/mkdir/unlink/stat/rename) or
@@ -192,7 +194,9 @@ pub const fn service_profile() -> DomainProfile {
                 | (1u64 << SYS_DUP)
                 | (1u64 << SYS_WAIT)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         quota_pages: 256,
         base_rights: Rights::READ.union(Rights::WRITE),
@@ -211,7 +215,9 @@ pub const fn parser_profile() -> DomainProfile {
                 | (1u64 << SYS_MMAP)
                 | (1u64 << SYS_MUNMAP)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         // Degraded parser: no new mappings — decode what is already
         // mapped and get out.
@@ -259,7 +265,9 @@ pub const fn plugin_profile() -> DomainProfile {
                 | (1u64 << SYS_IPC_REPLY)
                 | (1u64 << SYS_IPC_GRANT)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         // Degraded plugin: keep its IPC lifeline, stop reading new
         // inputs.
@@ -271,7 +279,9 @@ pub const fn plugin_profile() -> DomainProfile {
                 | (1u64 << SYS_IPC_REPLY)
                 | (1u64 << SYS_IPC_GRANT)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         quota_pages: 32,
         base_rights: Rights::READ,
@@ -299,7 +309,9 @@ pub const fn netd_profile() -> DomainProfile {
                 | (1u64 << SYS_NET_SEND)
                 | (1u64 << SYS_NET_RECV)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         // Degraded netd: NET_* is the whole point — it stays; the IPC
         // side channels drop.
@@ -310,7 +322,9 @@ pub const fn netd_profile() -> DomainProfile {
                 | (1u64 << SYS_NET_SEND)
                 | (1u64 << SYS_NET_RECV)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         quota_pages: 128,
         base_rights: Rights::READ.union(Rights::WRITE).union(Rights::GRANT),
@@ -350,7 +364,9 @@ pub const fn tcpip_profile() -> DomainProfile {
                 | (1u64 << SYS_SCHED_YIELD)
                 | (1u64 << SYS_CLOCK_GETTIME)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         // Degraded tcpip: NET_* is the whole point — it stays; the
         // client channels and the pacing drop (the netd rule).
@@ -359,7 +375,9 @@ pub const fn tcpip_profile() -> DomainProfile {
                 | (1u64 << SYS_NET_SEND)
                 | (1u64 << SYS_NET_RECV)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         quota_pages: 256,
         // READ|WRITE mint Device(0) READ+WRITE — the two halves of the
@@ -391,12 +409,19 @@ pub const fn net_client_profile() -> DomainProfile {
                 | (1u64 << SYS_IPC_RECV_WAIT)
                 | (1u64 << SYS_SCHED_YIELD)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         // Degraded client: no new requests (the pipes drop); a parked
         // reply is still answered into the pipes it no longer touches.
         degraded_syscalls: SyscallMask::from_bits(
-            (1u64 << SYS_READ) | (1u64 << SYS_WRITE) | (1u64 << SYS_EXIT) | (1u64 << SYS_GETPID),
+            (1u64 << SYS_READ)
+                | (1u64 << SYS_WRITE)
+                | (1u64 << SYS_EXIT)
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         quota_pages: 64,
         // READ only: base rights mint Device(0) too, and a client must
@@ -440,7 +465,9 @@ pub const fn package_manager_profile() -> DomainProfile {
                 | (1u64 << SYS_STAT)
                 | (1u64 << SYS_RENAME)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         // Degraded pkg: drain what is already open and leave — every
         // path that touches the tree by name (open/mkdir/unlink/
@@ -451,7 +478,9 @@ pub const fn package_manager_profile() -> DomainProfile {
                 | (1u64 << SYS_WRITE)
                 | (1u64 << SYS_CLOSE)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         quota_pages: 2112,
         base_rights: Rights::READ.union(Rights::WRITE),
@@ -485,6 +514,8 @@ pub const fn pkg_caller_profile() -> DomainProfile {
                 | (1u64 << SYS_RENAME)
                 | (1u64 << SYS_EXIT)
                 | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME)
                 | (1u64 << SYS_EXEC),
         ),
         degraded_syscalls: SyscallMask::from_bits(
@@ -492,7 +523,9 @@ pub const fn pkg_caller_profile() -> DomainProfile {
                 | (1u64 << SYS_WRITE)
                 | (1u64 << SYS_CLOSE)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         quota_pages: 2112,
         base_rights: Rights::READ.union(Rights::WRITE),
@@ -546,7 +579,9 @@ pub const fn app_profile() -> DomainProfile {
                 | (1u64 << SYS_CLOCK_GETTIME)
                 | (1u64 << SYS_SIGACTION)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         // Degraded app: keep draining what is already open; the power
         // to start anything new (fork/exec/open) drops.
@@ -556,7 +591,9 @@ pub const fn app_profile() -> DomainProfile {
                 | (1u64 << SYS_CLOSE)
                 | (1u64 << SYS_WAIT)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         ),
         quota_pages: 64,
         base_rights: Rights::READ.union(Rights::WRITE),
@@ -860,6 +897,8 @@ mod tests {
                     | (1u64 << SYS_CLOCK_GETTIME)
                     | (1u64 << SYS_EXIT)
                     | (1u64 << SYS_GETPID)
+                    | (1u64 << SYS_GETPPID)
+                    | (1u64 << SYS_UNAME)
             )
         );
         assert_eq!(
@@ -870,6 +909,8 @@ mod tests {
                     | (1u64 << SYS_NET_RECV)
                     | (1u64 << SYS_EXIT)
                     | (1u64 << SYS_GETPID)
+                    | (1u64 << SYS_GETPPID)
+                    | (1u64 << SYS_UNAME)
             )
         );
         assert_eq!(tcpip.base_rights, Rights::READ.union(Rights::WRITE));
@@ -891,6 +932,8 @@ mod tests {
                     | (1u64 << SYS_SCHED_YIELD)
                     | (1u64 << SYS_EXIT)
                     | (1u64 << SYS_GETPID)
+                    | (1u64 << SYS_GETPPID)
+                    | (1u64 << SYS_UNAME)
             )
         );
         assert_eq!(
@@ -900,6 +943,8 @@ mod tests {
                     | (1u64 << SYS_WRITE)
                     | (1u64 << SYS_EXIT)
                     | (1u64 << SYS_GETPID)
+                    | (1u64 << SYS_GETPPID)
+                    | (1u64 << SYS_UNAME)
             )
         );
         assert_eq!(client.base_rights, Rights::READ);
@@ -1089,7 +1134,9 @@ mod tests {
                 | (1u64 << SYS_STAT)
                 | (1u64 << SYS_RENAME)
                 | (1u64 << SYS_EXIT)
-                | (1u64 << SYS_GETPID),
+                | (1u64 << SYS_GETPID)
+                | (1u64 << SYS_GETPPID)
+                | (1u64 << SYS_UNAME),
         );
         assert_eq!(p.syscalls, expected, "the mask is exactly the file family");
         assert_eq!(p.name, "pkg");
@@ -1103,6 +1150,8 @@ mod tests {
                     | (1u64 << SYS_CLOSE)
                     | (1u64 << SYS_EXIT)
                     | (1u64 << SYS_GETPID)
+                    | (1u64 << SYS_GETPPID)
+                    | (1u64 << SYS_UNAME)
             )
         );
         for denied in [

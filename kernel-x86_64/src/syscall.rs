@@ -50,16 +50,17 @@ use aegis_os::syscall::Abi;
 #[cfg(not(test))]
 use aegis_os::syscall::{
     SYSCALL_COUNT, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_DEVREG, SYS_EXEC, SYS_EXIT, SYS_FORK,
-    SYS_GETPID, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT, SYS_IPC_REPLY,
-    SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP,
-    SYS_NET_RECV, SYS_NET_SEND, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_RENAME, SYS_SCHED_YIELD,
-    SYS_SIGACTION, SYS_SIGRETURN, SYS_STAT, SYS_UNLINK, SYS_WAIT, SYS_WRITE,
+    SYS_GETPID, SYS_GETPPID, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT,
+    SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP,
+    SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_RENAME,
+    SYS_SCHED_YIELD, SYS_SIGACTION, SYS_SIGRETURN, SYS_STAT, SYS_UNAME, SYS_UNLINK, SYS_WAIT,
+    SYS_WRITE,
 };
 #[cfg(test)]
 use aegis_os::syscall::{
-    SYSCALL_COUNT, SYS_CLOCK_GETTIME, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETPID, SYS_KILL,
-    SYS_LISTDIR, SYS_NANOSLEEP, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGRETURN, SYS_STAT, SYS_WAIT,
-    SYS_WRITE,
+    SYSCALL_COUNT, SYS_CLOCK_GETTIME, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETPID, SYS_GETPPID,
+    SYS_KILL, SYS_LISTDIR, SYS_NANOSLEEP, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGRETURN, SYS_STAT,
+    SYS_UNAME, SYS_WAIT, SYS_WRITE,
 };
 
 /// errno values this layer returns (negated, Linux-style, in RAX).
@@ -208,7 +209,16 @@ mod tests {
         assert_eq!(translate_nr(39, true), Some(SYS_GETPID as u64));
         assert_eq!(translate_nr(4, true), None, "old stat stays unmapped");
         assert_eq!(translate_nr(5, true), None, "fstat stays unmapped");
-        for nr in [4u64, 12, 32, 63, 64, 293] {
+        // E5-2/ADR-0054: uname(63) joins the mapped set — the utsname
+        // contract. The sub-64 collision story CHANGES: internal 63
+        // (EXIT) and Linux 63 (uname) now differ BY THE WHITELIST,
+        // not by refusal — Linux mode maps 63 to SYS_UNAME, the
+        // internal mode's raw 63 stays EXIT. The unmapped shapes are
+        // still pinned below (32 = the sharp old-style collision).
+        assert_eq!(translate_nr(63, true), Some(SYS_UNAME as u64));
+        // E5-1/ADR-0054: getppid(110) joins too.
+        assert_eq!(translate_nr(110, true), Some(SYS_GETPPID as u64));
+        for nr in [4u64, 12, 32, 64, 293] {
             assert_eq!(translate_nr(nr, true), None, "nr {nr}");
         }
     }
@@ -379,6 +389,8 @@ mod exec {
             // nr 39 here; the internal id 37 has no collision (the
             // K22 rename lesson's discipline).
             Decision::Allowed if nr8 == SYS_GETPID => sys_getpid(run),
+            Decision::Allowed if nr8 == SYS_GETPPID => sys_getppid(run),
+            Decision::Allowed if nr8 == SYS_UNAME => sys_uname(run, a1),
             Decision::Allowed if nr8 == SYS_CHROOT => sys_chroot(run, a1),
             Decision::Allowed if nr8 == SYS_MMAP => sys_mmap(run, a1, a2, a3, _a4, linux_abi),
             Decision::Allowed if nr8 == SYS_MUNMAP => sys_munmap(run, a1, a2),
@@ -1039,6 +1051,70 @@ mod exec {
             // errno, not a fabricated pid.
             Err(e) => sysabi::errno_of(&e) as u64,
         }
+    }
+
+    /// SYS_GETPPID() — E5-1/ADR-0054: the parent's pid. The same
+    /// zero-argument shape as getpid (argument registers ignored,
+    /// no user pointers, no capability checks); the executor reads
+    /// the process table's own `parent` field — the one wait4's
+    /// reaping and the orphan reparenting already maintain. The
+    /// parentless shape (supervisor-created, or an orphan the dead
+    /// init left behind) answers 0: the honest "no parent", never a
+    /// fabricated init pid.
+    fn sys_getppid(run: &mut crate::sched::context::UserRun) -> u64 {
+        use aegis_os::sys::SysRequest;
+        let Some(k) = context::kernel_mut() else {
+            return (-ENOSYS) as u64;
+        };
+        match k.execute(run.domain, SysRequest::GetPpid) {
+            Ok(v) => sysabi::rax_of(v),
+            // UnknownDomain is unreachable for a live run; any other
+            // refusal is the honest errno, not a fabricated ppid.
+            Err(e) => sysabi::errno_of(&e) as u64,
+        }
+    }
+
+    /// SYS_UNAME(buf) — E5-2/ADR-0054: the utsname contract. Six
+    /// fields x 65 bytes, NUL-padded, page-checked as ONE range
+    /// (390 bytes; the range check covers the whole struct — a
+    /// partial mapping is EFAULT, the clock_gettime discipline).
+    /// The strings are the kernel's OWN identity, filled once into
+    /// a kernel buffer, copied out through the SMAP window: no
+    /// double fetch, no user pointer outside the window.
+    fn sys_uname(run: &mut crate::sched::context::UserRun, buf: u64) -> u64 {
+        use crate::mm::user_range::copy_out_bytes;
+        if !validate_user_range(run, buf, 390, 390) {
+            let _ = context::kernel_mut().map(|k| k.report_fault(run.domain));
+            return (-EFAULT) as u64;
+        }
+        // The six fields, in Linux order: sysname, nodename,
+        // release, version, machine, domainname. 65 bytes each: 64
+        // content + the NUL. The identity is honest — no "(none)"
+        // placeholders, no fabricated glibc banners.
+        const FIELDS: [&str; 6] = [
+            "AegisOS", // sysname — the kernel's own name
+            "aegis",   // nodename — one stable node, no network yet
+            "0.2.0",   // release — the Cargo version this is
+            "0.2.0",   // version — same (no git-describe in no_std)
+            "x86_64",  // machine — the only target that boots
+            "",        // domainname — no NIS, Linux's own default
+        ];
+        let mut out = [0u8; 390];
+        for (i, f) in FIELDS.iter().enumerate() {
+            let b = f.as_bytes();
+            let len = b.len().min(64);
+            out[i * 65..i * 65 + len].copy_from_slice(&b[..len]);
+        }
+        IN_USER_COPY.store(true, Ordering::SeqCst);
+        if crate::hw::smap_active() {
+            crate::hw::stac();
+        }
+        let _ = copy_out_bytes(buf, &out, &|va, b| memops::write_u8_va(va, b));
+        if crate::hw::smap_active() {
+            crate::hw::clac();
+        }
+        IN_USER_COPY.store(false, Ordering::SeqCst);
+        0
     }
 
     /// SYS_LISTDIR(fd, buf, len) — Phase 7: the shell's `ls`. The

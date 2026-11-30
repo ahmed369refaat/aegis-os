@@ -53,6 +53,21 @@ static inline i64 sys6(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e)
 #define SYS_EXEC        19
 #define SYS_WAIT        20
 #define SYS_GETPID      37 /* E2-1/ADR-0052: past the 33..36 collision belt */
+#define SYS_GETPPID     38 /* E5-1/ADR-0054: the parent's pid (0 = parentless) */
+#define SYS_UNAME       39 /* E5-2/ADR-0054: the utsname contract, 6x65 NUL-padded */
+
+/* E5-2/ADR-0054: the Linux utsname contract — six 65-byte fields
+ * (64 content + NUL), in order: sysname, nodename, release,
+ * version, machine, domainname. 390 bytes total; the kernel fills
+ * and copies out through the page-checked window. */
+struct aegis_utsname {
+    char sysname[65];
+    char nodename[65];
+    char release[65];
+    char version[65];
+    char machine[65];
+    char domainname[65];
+};
 #define SYS_SCHED_YIELD 24
 #define SYS_PIPE_READ   30
 #define SYS_PIPE_WRITE  31
@@ -99,6 +114,8 @@ i64   fork(void);
 i64   execve(const char *path, char *const argv[], char *const envp[]);
 i64   wait4(i64 pid, i32 *wstatus, i64 options);
 i64   getpid(void);
+i64   getppid(void);
+i64   uname(struct aegis_utsname *buf);
 i64   read(int fd, void *buf, size_t n);
 
 /* readline: one line from fd 0 into buf (max n-1 bytes + NUL).

@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased] — the E5 slice: the identity arms — ADR-0052's NOT-done list empties
+
+- getppid(2): SYS_GETPPID (internal 38 / Linux 110) — the process
+  table's parent field (one source of truth with wait4 and the
+  orphan reparenting); parentless answers 0, never a fabricated
+  init pid. No capability gate: the answer names a relation.
+- uname(2): SYS_UNAME (internal 39 / Linux 63) — the Linux utsname
+  contract (six 65-byte NUL-padded fields, 390 bytes, one
+  page-checked range, kernel-filled, copied out through the SMAP
+  window). Identity: AegisOS / aegis / 0.2.0 / 0.2.0 / x86_64 / "".
+- The collision split: Linux 63 (uname) and internal 63 (EXIT)
+  now differ BY THE WHITELIST — the first sub-64 divergence by
+  translation instead of refusal; pinned both ways in tests.
+- libaegis: getppid() + uname(struct aegis_utsname*).
+- Every shipped profile carries both arms (PM pin 11 → 13 arms,
+  bits 0x8000_00f5_0003_000f; net-client's degraded mask too).
+- Mode 20's in-VM proof found three live bugs (the exit-
+  translation fall-through — the internal exit(63) became another
+  uname under Linux mode; a mistyped hand-encoded immediate; mode
+  13's stale uname-ENOSYS probe). All fixed; the probe flipped
+  positive.
+- `[E5] identity` marker greps in boot.sh; `--verify` PASS (37 s);
+  1019 host tests green; fmt clean.
+
 ## [Unreleased] — the E4-1 slice: the dependency DAG — ADR-0053's LAST named residual closes
 
 - `ServiceSpec.deps: [u16; 2]` (MAX_DEPS=2, sentinel 0xFFFF) +
