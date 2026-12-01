@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased] — the R1 slice: the product runtime — a boot that stays alive
+
+- The boot fork (R1-1): a PRODUCT image
+  (target/aegis-boot-product.elf) linked from the same stub and
+  kernel blob with --defsym=product_mode=1; the stub hands the word
+  to kmain in R8; the proof image (every existing verify lane) is
+  unchanged. The multiboot cmdline carrier was built and found DEAD
+  on QEMU 10 (flag set, PA filled, string never written — verified
+  by probe, by a 1 GiB in-kernel scan, and by a monitor scan on a
+  minimal multiboot kernel); the host-tested token scanner stays.
+- PID 1's forever supervisor (R1-2): ring3-init mode 3 — fork →
+  execve("/bin/sh") → blocking wait4(-1) → reap → fork again,
+  forever; orphan reaping rides the same wait4; a crashed service
+  restarts; the supervisor exits only on kernel-side refusals
+  (87/88/89) or the FATAL drain.
+- The continuous schedule loop (R1-3):
+  park::dispatch_forever() over the proven dispatch_next; PID 1's
+  eternal wait4 keeps the dispatcher from ever running dry.
+- --verify-product: PRODUCT BOOT: PASS (markers + aliveness — the
+  45 s budget kill is the proof: rc=124 means still alive; the [SH]
+  up/idle cycle shows the respawn loop working). --verify PASS
+  (56 s), workspace 1020/0, fmt clean.
+- The #UD found live: the product path's first launch faulted at
+  sysretq — EFER.SCE/STAR/LSTAR's bring-up sat in proof-only step
+  10; product_runtime now performs it (guarded 8-page syscall stack
+  + the entry MSRs) and arms the timer after them.
+
 ## [Unreleased] — the E5 slice: the identity arms — ADR-0052's NOT-done list empties
 
 - getppid(2): SYS_GETPPID (internal 38 / Linux 110) — the process

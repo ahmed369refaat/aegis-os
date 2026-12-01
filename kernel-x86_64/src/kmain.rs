@@ -153,7 +153,15 @@ fn describe_err(e: &M1Error) -> &'static str {
 }
 
 /// Called from `boot::aegis_kmain_entry` once long mode is up.
-pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
+// R1 (the product-runtime round): the boot-mode word arrives in R8
+// from the stub — 1 = the PRODUCT image (boot.sh links the stub with
+// --defsym=product_mode=1), 0 = the proof image every existing lane
+// boots. QEMU 10's multiboot loader never materializes -append in
+// guest RAM (verified live: flags bit 2 set, pa points at the image
+// tail, all zeros there, a full low-RAM scan finds nothing), so the
+// cmdline carrier is dead on this emulator and the boot mode rides
+// the same channel the entry address rides: a link-time constant.
+pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
     serial::init();
     let mut out = |s: &str| serial::write_str(s);
     line(&mut out, &["AEGIS-M1 x86_64 kernel booting"]);
@@ -208,14 +216,17 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     let mem_upper = memops::read_u32(info as u64 + 8);
     let mi = multiboot::parse(flags, mem_lower, mem_upper);
     {
-        let mut b = [0u8; 20];
+        let mut b = [0u8; 18];
         line(
             &mut out,
             &[
-                "[BOOT] multiboot ok: mem_lower=",
-                strutil::dec(mem_lower as u64, &mut b),
+                "[BOOT] multiboot ok: flags=0x",
+                strutil::hex(u64::from(flags), &mut b),
+                " mem_lower=",
             ],
         );
+        // (R1 diagnostic: the hex above names the info flags — bit
+        // 2 (0x4) is the cmdline-valid flag the product fork reads.)
         let mut b2 = [0u8; 20];
         line(
             &mut out,
@@ -378,6 +389,22 @@ pub extern "C" fn kmain(magic: u32, info: u32) -> ! {
     k.set_monitor_window(MONITOR_WINDOW_TSC);
     crate::sched::context::set_kernel(&mut k as *mut Kernel<KERNEL_POOL_FRAMES>);
     let t_boot = hw::boot_tsc();
+
+    // ── R1 (the product-runtime round): the product boot fork ──────
+    // A product image (boot_mode == 1, the stub's link-time word)
+    // skips EVERY proof below — no M1 sequence, no fault-injection
+    // selftests, no guard-page #PF at the end — and instead runs the
+    // PRODUCT path: the checks a real deployment needs (they are all
+    // above us: multiboot validity, memory bounds, the pool claim,
+    // the W^X image proofs, the exception machinery), then PID 1
+    // with its forever supervisor, then a CONTINUOUS schedule loop
+    // that never halts. The proof lanes boot boot_mode == 0 and are
+    // byte-for-byte unchanged — the fork sits before section 4, the
+    // first proof step, and after every invariant check the product
+    // relies on.
+    if boot_mode == 1 {
+        product_runtime(&mut k, &mut pool);
+    }
 
     // ── 8b. capacity selftest (K20/P0-1) ───────────────────────────
     // The production-limits round (docs/capacity.md): report the
@@ -6008,6 +6035,177 @@ fn p2_1_sysstorm_step<const N: usize>(
             &["[VERDICT] P2-1 ENTRY-SEAM: FAIL — the storm or the writer did not exit clean (see the exit codes above); halting"],
         );
         hw::halt_forever();
+    }
+}
+
+// ── R1 (the product-runtime round) ─────────────────────────────────
+/// The PRODUCT boot path: reached only from the cmdline fork (the
+/// `aegis.product=1` token), never from any verify lane. Everything
+/// a deployment needs has already run above the fork: multiboot
+/// validation, memory bounds, the frame pool claim + scrub, the
+/// exception machinery, the W^X image selftests, KASLR. What is
+/// SKIPPED is everything that makes a proof boot a proof: the M1
+/// sequence, the fault-injection selftests, the rogue/containment
+/// demos, the sysstorm, the guard-page #PF that ends every verify
+/// boot on purpose.
+///
+/// The path instead:
+///  1. arms the preemption timer (a product without ticks cannot
+///     schedule — the same `preempt::arm()` the proof walk runs
+///     before its first preemptible launch);
+///  2. spawns PID 1 (INIT_PID, the service profile, the Linux ABI)
+///     from the RING3_INIT blob in MODE 3 — the forever supervisor:
+///     fork -> execve("/bin/sh") -> blocking wait4(-1) -> reap ->
+///     fork again, forever. The marker string the blob writes rides
+///     the data page (the contract every other blob message uses):
+///     mode byte at 0, the marker at 0x700 into the page;
+///  3. enters the CONTINUOUS schedule loop. PID 1 blocks in wait4
+///     for its whole life, so the dispatcher never runs dry: the
+///     loop below IS the product's "stay alive" — it has no exit,
+///     no halt, no unwinding back to kmain. The only way out is an
+///     explicit kernel shutdown, which does not exist yet (R1's
+///     named boundary), or a kernel bug (which halts loudly — the
+///     dispatcher's own KERNEL BUG lines).
+///
+/// The loop's shape is dispatch_next's own contract turned
+/// inside-out for a supervisor that never exits: every domain the
+/// supervisor forks (services, their children, reparented orphans)
+/// is scheduled by the same dispatcher, and every completed exit is
+/// drained HERE — the spawner's teardown contract, kmain's own
+/// drain pattern, running for as long as the machine does.
+fn product_runtime<const N: usize>(
+    k: &mut Kernel<N>,
+    mut pool: &mut crate::frames::FramePool<N>,
+) -> ! {
+    let mut out = |s: &str| serial::write_str(s);
+    line(
+        &mut out,
+        &["[R1] product boot: the product image (the stub's product_mode word) — skipping the proof walk"],
+    );
+
+    // The ring-3 bring-up the proof walk owns: a guarded syscall stack
+    // and the SYSCALL/SYSRET entry MSRs. The product CANNOT skip these
+    // — its PID 1 crosses the same hardware boundary on its first
+    // instruction (found live: enter_ring3's sysretq faulted #UD
+    // because EFER.SCE/STAR/LSTAR were never armed on this path — the
+    // proof walk's step 10 owned them, and step 10 is proof-only).
+    // Same 8-page stack the fork path's dispatch depth measured
+    // (ADR-0024 D2: the guard catches overflow loudly).
+    let syscall_stack = match mm::stacks::alloc(&mut pool, &mut k.frames, 8) {
+        Ok(st) => st,
+        Err(_) => {
+            line(
+                &mut out,
+                &["[R1] product: ERROR: syscall stack alloc failed; halting"],
+            );
+            hw::halt_forever();
+        }
+    };
+    arch::gdt::set_rsp0(syscall_stack.top_va());
+    arch::percpu::set_kstack_top(syscall_stack.top_va());
+    arch::syscall_entry::set_entry_stack(syscall_stack.top_va());
+    arch::syscall_entry::init();
+    line(
+        &mut out,
+        &["[R1] product: syscall entry armed (guarded stack, STAR/LSTAR/SFMASK/SCE)"],
+    );
+
+    // The preemption timer — AFTER the entry MSRs (the proof walk's
+    // own order: arm() sits after the whole ring-3 machinery is live;
+    // arming it before EFER.SCE put the first tick's frame on a
+    // machine whose entry had never been armed).
+    crate::sched::preempt::arm();
+
+    // PID 1, mode 3 (the forever supervisor). The data page: the
+    // mode byte at 0, then the 68-byte marker at 0x700 — the blob's
+    // write(1, 0x403700, 68) reads exactly there.
+    static PRODUCT_MARKER: &[u8] =
+        b"[R1] product: PID 1 supervisor live, service respawn forever\n";
+    let mut data = [0u8; 0x70];
+    data[0] = 3; // mode 3: the product supervisor
+    let m = PRODUCT_MARKER.len().min(0x1000 - 0x700);
+    let mut big = [0u8; 0x1000];
+    big[..data.len()].copy_from_slice(&data);
+    big[0x700..0x700 + m].copy_from_slice(&PRODUCT_MARKER[..m]);
+    let sp = match mm::user::spawn_user_blob(
+        k,
+        pool,
+        aegis_os::proc::INIT_PID,
+        aegis_os::profile::service_profile(),
+        RING3_INIT,
+        &big,
+    ) {
+        Ok(sp) => sp,
+        Err(_) => {
+            line(
+                &mut out,
+                &["[R1] product: ERROR: PID 1 spawn failed; halting"],
+            );
+            hw::halt_forever();
+        }
+    };
+    // PID 1 speaks Linux numbers — the supervisor's declaration,
+    // inherited by every service it forks (ADR-0003).
+    let _ = k.set_domain_abi(aegis_os::proc::INIT_PID, aegis_os::syscall::Abi::Linux);
+    let kernel_cr3 = hw::read_cr3();
+    sp.run.tables.activate();
+    crate::sched::context::begin(sp.run);
+    crate::sched::context::launch(&sp.ctx);
+    hw::write_cr3(kernel_cr3);
+
+    // The CONTINUOUS schedule loop. `launch` returned: the first
+    // run either parked (wait4) or exited into the mailbox; the
+    // dispatcher below owns the machine from here on. Every drain
+    // is the same teardown the proof walk performs once — here it
+    // runs for the machine's whole life. `dispatch_next` never
+    // returns while ANY run is parked or sleeping, and PID 1's
+    // eternal wait4 guarantees at least one always is.
+    loop {
+        // Drain completed exits (both paths leave the run in the
+        // slot or the mailbox — round U's lesson, held to here).
+        if let Some(run) = crate::sched::context::try_take() {
+            if !matches!(run.exit, crate::sched::context::ExitKind::Exited(0)) {
+                // A nonzero exit from PID 1 itself is the one FATAL
+                // shape in the product: the supervisor died (mode
+                // 3's named failure exits 87/88/89, or a wstatus
+                // we did not order). The product cannot run without
+                // PID 1 — halt loudly, never zombie-along.
+                let mut b = [0u8; 20];
+                let code = match run.exit {
+                    crate::sched::context::ExitKind::Exited(c) => c,
+                    _ => u64::MAX,
+                };
+                line(
+                    &mut out,
+                    &[
+                        "[R1] product: FATAL: PID 1 exited code=",
+                        strutil::dec(code, &mut b),
+                        " — the supervisor never exits on its own; halting",
+                    ],
+                );
+                hw::halt_forever();
+            }
+            mm::user::destroy_user(k, pool, run.domain);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, run.domain);
+        }
+        while let Some((dom, exit)) = crate::sched::park::completed_drain() {
+            // Service exits are the SUPERVISOR'S business (its
+            // wait4 consumes them); a completed entry the kernel
+            // drains here is one the supervisor has not reaped YET
+            // — leave it parked-side teardown to the same contract
+            // the proof walk uses (destroy + scheduler removal).
+            // PID 1's own exit never arrives here: it is the
+            // try_take FATAL above or the loop's eternal wait4.
+            let _ = exit;
+            mm::user::destroy_user(k, pool, dom);
+            let _ = crate::sched::preempt::on_exit(&mut k.sched, dom);
+        }
+        // The product's heartbeat: schedule until the next exit.
+        // dispatch_next's own idle (sti+hlt while sleepers exist)
+        // IS the product idle — interrupts wake it, the loop runs
+        // forever. The kernel_cr3 dance mirrors every launcher: the
+        // dispatcher's CR3 activations are balanced by its resumes.
+        crate::sched::park::dispatch_forever();
     }
 }
 

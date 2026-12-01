@@ -664,7 +664,7 @@ mod boot {
     /// saved resume chain (kmain's launch point) is restored and
     /// `resume_kernel` lands in kmain — the same control flow a flat
     /// kmain-only boot has, one nesting level deeper.
-    fn dispatch_next() -> ! {
+    pub(super) fn dispatch_next() -> ! {
         // kmain's launch point, before any resume_parked of ours
         // overwrites the eight slots — in a .bss STATIC (see
         // The outer chain lives in the context entry slot (beside
@@ -763,6 +763,19 @@ pub use boot::{
     exit_resume, fault_exit_resume, park_current_exec_image, park_current_from_syscall,
     park_current_reexec, parked_from_current_syscall,
 };
+
+/// R1 (the product-runtime round): the product loop's scheduler
+/// entry. `dispatch_next` never returns while any run is parked,
+/// sleeping, or exits-pending — and PID 1's eternal wait4
+/// guarantees at least one always is — so this call IS the
+/// product's "stay alive": it schedules domains, drains exits
+/// through its own settle path, and idles (sti+hlt) under
+/// sleepers. The thin wrapper exists so the product loop names
+/// what it calls; the semantics are dispatch_next's, unchanged.
+#[cfg(not(test))]
+pub fn dispatch_forever() -> ! {
+    boot::dispatch_next()
+}
 
 #[cfg(test)]
 mod tests {

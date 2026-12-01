@@ -93,6 +93,17 @@ pub fn read_u16(pa: u64) -> u16 {
     unsafe { (translate(pa) as *const u16).read_volatile() }
 }
 
+/// Volatile byte read at physical address `pa`, through the direct
+/// map — the multiboot cmdline scanner's reader (R1: the product
+/// boot token). The narrowest width on purpose: the cmdline copy
+/// walks one byte at a time and must not over-read past the NUL.
+///
+/// SAFETY: `pa` must be mapped readable through the direct map.
+pub fn read_u8(pa: u64) -> u8 {
+    // SAFETY: see function docs.
+    unsafe { (translate(pa) as *const u8).read_volatile() }
+}
+
 /// Read one byte at a user (or kernel) VA — the only volatile reader
 /// the user-copy path is allowed to use (N1, ADR-0007 §1): it touches
 /// exactly one byte, so a validated `[buf, buf+len)` can never fault.

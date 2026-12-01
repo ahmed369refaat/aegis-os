@@ -213,6 +213,19 @@ ld -m elf_i386 -T boot-x86_64/stub.ld \
    --defsym=kernel_entry_lo="$ENTRY_LO" \
    --defsym=kernel_entry_hi="$ENTRY_HI" \
    -o "$IMAGE" "$STUB_OBJ"
+# R1 (the product-runtime round): the PRODUCT image — the same stub,
+# the same kernel blob, ONE word different: the stub's product_mode
+# link constant (R8 at the handoff). The proof image above stays
+# byte-for-byte what every verify lane boots; the product lane boots
+# this one. (QEMU 10's multiboot loader never materializes -append
+# in guest RAM — verified live — so the boot mode cannot travel the
+# cmdline; it travels the link, the channel the entry already uses.)
+IMAGE_PRODUCT=target/aegis-boot-product.elf
+ld -m elf_i386 -T boot-x86_64/stub.ld \
+   --defsym=kernel_entry_lo="$ENTRY_LO" \
+   --defsym=kernel_entry_hi="$ENTRY_HI" \
+   --defsym=product_mode=1 \
+   -o "$IMAGE_PRODUCT" "$STUB_OBJ"
 
 if [ "${1:-}" = "--build-only" ]; then
   echo "image: $IMAGE"
@@ -548,6 +561,19 @@ case "${1:-}" in
       "[KBD2] scancode decoded: byte 0x"  # the decoded key, keyboard-tagged, in the console-in ring
       "[KBD2] negotiated scancode set 2, ack=0x"  # the real 0xF0/0x02 protocol exchange
     )
+    ;;
+  # R1 (the product-runtime round): the PRODUCT lane. The same
+  # kernel image, booted with the aegis.product=1 token — the fork
+  # inside kmain skips every proof and runs PID 1 + the continuous
+  # schedule loop. Success = the product markers print AND the
+  # machine is STILL ALIVE at the budget kill (an alive machine
+  # fights the timeout: QEMU is TERM'd, rc=124 — a clean exit or a
+  # crash before the markers is the failure). The verify lanes never
+  # pass -append and stay byte-for-byte unchanged.
+  --verify-product)
+    MODE=product
+    QEMU_TIMEOUT_PRODUCT=45
+    EXTRA_GREPS=()
     ;;
   --verify-smp)
     MODE=verify
@@ -1375,6 +1401,62 @@ grep -qF "(virtio-blk) → dom" "$LOG" || { echo "VERIFY FAIL: the virtio-blk cl
     echo "BOOT VERIFY: FAIL"
     exit 1
   fi
+elif [ "$MODE" = "product" ]; then
+  # ── R1: the PRODUCT lane's own tail ────────────────────────────
+  # Aliveness IS the proof: the machine must still be fighting the
+  # budget when the TERM arrives. rc=124 (timeout kill) with the
+  # markers printed = ALIVE. A clean QEMU exit (rc=0) means the
+  # kernel halted or crashed — the one thing the product must never
+  # do on its own. Any other rc names a real failure.
+  echo "==> [4/4] booting in QEMU (product mode, aegis.product=1) — PID 1 + the continuous schedule loop; the budget kill is the aliveness proof"
+  LOG=target/lane-logs/product.log
+  mkdir -p target/lane-logs
+  : > "$LOG"
+  START=$(date +%s.%N)
+  set +e
+  # The PRODUCT image: the stub's product_mode word flips the kernel
+  # into the product path. No -append (the multiboot cmdline carrier
+  # is dead on this QEMU — see the stub's comment).
+  timeout "$QEMU_TIMEOUT_PRODUCT" qemu-system-x86_64 \
+      "${MACHINE_ARGS[@]}" -kernel "$IMAGE_PRODUCT" -display none \
+      -serial stdio -no-reboot < /dev/null | tee "$LOG"
+  RC=$?
+  set -e
+  END=$(date +%s.%N)
+  echo
+  echo "product wall-clock: $(awk -v e="$END" -v s="$START" 'BEGIN { printf "%.2f", e - s }') s (budget ${QEMU_TIMEOUT_PRODUCT}s, QEMU startup included)"
+  ok=1
+  # The markers: the fork ran, PID 1 is up, the loop scheduled.
+  grep -qF "[R1] product boot: the product image" "$LOG" \
+    || { echo "PRODUCT FAIL: the product fork marker missing (did the product image boot?)"; ok=0; }
+  grep -qF "[R1] product: PID 1 supervisor live, service respawn forever" "$LOG" \
+    || { echo "PRODUCT FAIL: the PID-1 supervisor marker missing"; ok=0; }
+  # The proof walk must NOT have run: its first marker (the M1
+  # sequence's own line) names a fork that never happened.
+  if grep -qF "[SMP] AP 1 up at CPL 0" "$LOG"; then
+    : # the base pc lane carries no AP; nothing to check there
+  fi
+  if grep -q "Hello from AegisOS domain 1" "$LOG"; then
+    echo "PRODUCT FAIL: the PROOF walk ran (hello-domain marker present) — the fork did not skip it"
+    ok=0
+  fi
+  if grep -qF "M1-EXIT-CRITERIA: PASS" "$LOG"; then
+    echo "PRODUCT FAIL: the proof verdict printed in product mode"
+    ok=0
+  fi
+  # Aliveness: the timeout kill (124) is the SUCCESS shape.
+  if [ "$RC" != "124" ]; then
+    echo "PRODUCT FAIL: QEMU exited rc=$RC before the budget — the product did not stay alive (a halt, a crash, or a triple fault)"
+    ok=0
+  else
+    echo "product: still alive at the ${QEMU_TIMEOUT_PRODUCT}s budget kill — the continuous schedule loop holds"
+  fi
+  if [ "$ok" = 1 ]; then
+    echo "PRODUCT BOOT: PASS (markers + aliveness)"
+    exit 0
+  fi
+  echo "PRODUCT BOOT: FAIL (see $LOG)"
+  exit 1
 else
   echo "==> [4/4] booting in QEMU"
   exec qemu-system-x86_64 "${QEMU_ARGS[@]}"

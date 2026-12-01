@@ -69,6 +69,8 @@ _ring3_start:
     je 60f                         /* mode 1: the service supervisor */
     cmp eax, 2
     je 65f                         /* mode 2: the TABLE supervisor (E2-3) */
+    cmp eax, 3
+    je 75f                         /* mode 3: the PRODUCT supervisor (R1) */
     /* mode 0: the original Phase-7 proof, unchanged */
     mov eax, 57                       /* fork() — nr 57: child A */
     syscall
@@ -525,6 +527,99 @@ _ring3_start:
 86: mov eax, 231
     mov edi, 86                       /* mode 2: a wait4 errno that is
                                           not ECHILD */
+    syscall
+
+    /* == R1 (the product-runtime round): mode 3 - the PRODUCT
+       supervisor, PID 1's long-lived shape. The E1-2 proof ran a
+       BUDGET (3 runs, then exit); the product runs FOREVER: one
+       service child at a time, fork -> child execve("/bin/sh") ->
+       parent BLOCKING wait4(-1) -> reap -> FORK AGAIN, forever.
+       Orphan reaping rides the same wait4(-1): any child the
+       wider world reparents to PID 1 is consumed by the same
+       loop. exit_group NEVER runs on the success path: PID 1
+       exits only on an explicit kernel shutdown, which does not
+       exist yet (R1's own boundary - the loop IS the product).
+       Failure exits 87/88/89 name themselves; a wstatus that is
+       not clean still respawns (a crashed service is RESTARTED,
+       not fatal - the supervisor's whole job). The marker prints
+       ONCE (the first completed cycle), then the loop goes quiet
+       - the log stays readable, the machine stays alive. */
+75: xor r13d, r13d                 /* completed cycles (marker gate) */
+750: /* -- the forever cycle -- */
+    mov eax, 57                       /* fork() - nr 57 */
+    syscall
+    test rax, rax
+    js 87f                            /* the fork refused */
+    jz 76f                            /* rax == 0: the exec child */
+    /* parent: fresh wstatus mmap AFTER the fork (the CoW rule,
+       every cycle - mode 1's measured lesson) */
+    mov eax, 9                        /* mmap(0, 4096, RW, 0x22) */
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 0x22
+    syscall
+    cmp rax, 0x1000
+    jl 88f                            /* the wstatus mmap failed */
+    mov r14, rax
+751: mov eax, 61                       /* wait4(-1, ws, 0, 0) - the
+                                          BLOCKING reap; orphan
+                                          reparents arrive on the
+                                          same arm */
+    mov rdi, -1
+    mov rsi, r14
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    cmp rax, -10                      /* ECHILD: drained (should not
+                                          happen with the service
+                                          running, but the loop does
+                                          not assume it) */
+    je 750b                           /* refork immediately */
+    cmp rax, 3
+    jl 89f                            /* an errno that is not ECHILD */
+    /* the reaped wstatus: any value - a crashed service
+       restarts; the count only gates the marker */
+    inc r13d
+    cmp r13d, 1
+    jne 750b                          /* the marker fires once */
+    mov eax, 1                        /* write(1, msg, len) - the
+                                          product-up marker */
+    mov edi, 1
+    mov rsi, 0x00403700
+    mov edx, 68
+    syscall
+    jmp 750b                          /* forever - the product loop */
+76: /* the exec child: build "/bin/sh" + argv at 0x403740..
+       (PAST the marker string, 0x403700+46) */
+    mov rax, 0x0068732f6e69622f       /* "/bin/sh\0" */
+    mov qword ptr [0x00403740], rax
+    mov qword ptr [0x00403780], 0x00403740 /* argv[0] -> path */
+    mov qword ptr [0x00403788], 0     /* argv[1] = NULL */
+    mov eax, 59                       /* execve(path, argv, NULL) */
+    mov rdi, 0x00403740
+    mov rsi, 0x00403780
+    xor edx, edx
+    syscall                           /* never returns on success */
+    /* execve refused - the child dies NAMING the errno; the
+       parent sees the wstatus and respawns (50 + |errno|) */
+    mov rdi, 50
+    sub rdi, rax
+    mov eax, 231
+    syscall
+
+    /* -- mode 3's own failure exits (87..89) -- */
+87: mov eax, 231
+    mov edi, 87                       /* mode 3: a service fork
+                                          refused */
+    syscall
+88: mov eax, 231
+    mov edi, 88                       /* mode 3: a wstatus mmap
+                                          failed */
+    syscall
+89: mov eax, 231
+    mov edi, 89                       /* mode 3: a wait4 errno that
+                                          is not ECHILD */
     syscall
 "#,
 );

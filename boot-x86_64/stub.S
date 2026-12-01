@@ -31,7 +31,7 @@
  */
 
 .set MB_MAGIC,      0x1BADB002
-.set MB_FLAGS,      0x3             /* page-align modules | want memory info */
+.set MB_FLAGS,      0x7             /* page-align modules | want memory info | want cmdline (R1: the product token) */
 .set MB_CHECKSUM,   -(MB_MAGIC + MB_FLAGS)
 
 .section .mbheader, "a"
@@ -189,6 +189,21 @@ _start:
     shlq    $32, %rax
     orq     %rax, %rcx            /* RCX = full entry       */
     addq    $24, %rsp             /* drop the staged words  */
+    /* R1 (the product-runtime round): the boot-mode word. QEMU 10's
+     * multiboot loader NEVER writes the -append string into guest
+     * RAM (verified live: flags bit 2 set, the pa field points at
+     * the end of the loaded image, the bytes there are zeros — and
+     * a full low-RAM scan for the token found nothing; the string
+     * exists only inside QEMU's own fw_cfg state). The cmdline
+     * carrier is therefore DEAD on this lane, and the boot mode
+     * travels the SAME channel the entry address already travels:
+     * a boot.sh --defsym constant baked into the stub. product_mode
+     * defaults to 0 (every existing lane builds the same proof
+     * image, byte-for-byte semantics); the product lane links it
+     * to 1. R8 is free at the handoff (the SysV red zone is not
+     * ours; the kernel's first instruction owns every caller-save).
+     */
+    movl    $product_mode, %r8d     /* R8 = 1 in the product image, 0 otherwise */
     /* Jump to the kernel entry (higher-half VA; mapped above). */
     jmp     *%rcx
     /* Never reached. */
@@ -222,5 +237,9 @@ kernel_blob_end:
 .p2align 4
 mb_magic_saved:  .long 0
 mb_info_saved:   .long 0
+    /* R1: the boot-mode default — 0 (proof boot). boot.sh's
+     * --defsym=product_mode=1 OVERRIDES this weak definition. */
+.weak product_mode
+product_mode:    .long 0
 stub_tsc_lo:     .long 0
 stub_tsc_hi:     .long 0

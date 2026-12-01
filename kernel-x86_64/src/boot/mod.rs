@@ -51,6 +51,8 @@ pub extern "C" fn aegis_entry_64() {
         "movl    %edi, %ebx",  // magic
         "movl    %esi, %r12d", // info address
         "movq    %rdx, %rbp",  // boot TSC
+        "movq    %r8, %r13",   // R1: the boot-mode word (the stub's
+        // product_mode link constant)
         // 2. Zero .bss: [ _bss_start, _bss_end ), 8 bytes at a time.
         //    The multiboot loader zeroed the *stub's* bss only; the
         //    kernel's .bss (beyond the embedded blob) is ours to clear.
@@ -70,9 +72,11 @@ pub extern "C" fn aegis_entry_64() {
         "movl    %eax, BOOT_TSC_HI(%rip)",
         // 4. Switch to the kernel stack (defined in linker.ld).
         "lea     stack_top(%rip), %rsp",
-        // 5. aegis_kmain_entry(magic, info) — SysV: rdi, rsi.
+        // 5. aegis_kmain_entry(magic, info, boot_mode) — SysV: rdi,
+        //    rsi, rdx. R8's word survived .bss zeroing in r13.
         "movl    %ebx, %edi",
         "movl    %r12d, %esi",
+        "movq    %r13, %rdx",
         "call    aegis_kmain_entry",
         // Unreachable: kmain never returns.
         "1:",
@@ -86,6 +90,6 @@ pub extern "C" fn aegis_entry_64() {
 /// The exported entry called by the 64-bit boot stub. Forwards to the
 /// Rust kmain (see kmain.rs).
 #[unsafe(no_mangle)]
-pub extern "C" fn aegis_kmain_entry(magic: u32, info: u32) -> ! {
-    crate::kmain::kmain(magic, info)
+pub extern "C" fn aegis_kmain_entry(magic: u32, info: u32, boot_mode: u64) -> ! {
+    crate::kmain::kmain(magic, info, boot_mode)
 }

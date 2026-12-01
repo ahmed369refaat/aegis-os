@@ -68,6 +68,47 @@ pub fn parse(flags: u32, mem_lower: u32, mem_upper: u32) -> MemInfo {
 /// validated).
 pub const FLAG_MODS: u32 = 1 << 3;
 
+/// R1-1 (the product-runtime round): bit 2 of the multiboot info
+/// flags — "the `cmdline` field (info+16) is valid". QEMU's
+/// `-kernel ... -append` and GRUB's `kernel ... -- ...` both set it;
+/// a bare boot leaves it clear. The kernel treats an absent cmdline
+/// as the PROOF boot (the default, every existing lane unchanged).
+pub const FLAG_CMDLINE: u32 = 1 << 2;
+
+/// The longest cmdline the kernel will parse (bytes). A longer line
+/// is truncated at the token boundary, never trusted past its end —
+/// the same bounded-copy discipline every user string already
+/// follows (SYS_EXEC's path marshal, for one).
+pub const MAX_CMDLINE: usize = 128;
+
+/// R1-1: does the parsed cmdline carry the product-mode token? The
+/// scan is over the BOUNDED, kernel-owned copy (the caller read it
+/// out of the direct map first); the token must be whole —
+/// `aegis.product=1` as its own whitespace-delimited word, never a
+/// substring accident (`xaegis.product=1` does not count). PURE,
+/// host-testable: `read` is the same injected accessor the module
+/// parser uses.
+#[must_use]
+pub fn cmdline_has_product_token(line: &[u8]) -> bool {
+    const TOKEN: &[u8] = b"aegis.product=1";
+    let n = line.len();
+    let mut i = 0usize;
+    while i < n {
+        // Skip separators (space, tab, anything non-printable).
+        while i < n && !(line[i].is_ascii_graphic()) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && line[i].is_ascii_graphic() {
+            i += 1;
+        }
+        if &line[start..i] == TOKEN {
+            return true;
+        }
+    }
+    false
+}
+
 /// One parsed module descriptor (start/end are PHYSICAL addresses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModInfo {
@@ -144,6 +185,35 @@ mod tests {
     // QEMU `-m 128M -machine pc` typically reports ~126 MiB upper.
     fn qemu_like() -> MemInfo {
         parse(FLAG_MEM_INFO, 639, 129_000)
+    }
+
+    // R1-1 (the product-runtime round): the cmdline token scan.
+    // Four shapes: the token alone, the token among neighbors, the
+    // SUBSTRING accident (must NOT count — a whole-word scan, not a
+    // strstr), and the absent/empty line. The scan is pure and
+    // bounded; these pin the discipline the kmain gate reads.
+    #[test]
+    fn cmdline_product_token_shapes() {
+        assert!(cmdline_has_product_token(b"aegis.product=1"));
+        assert!(cmdline_has_product_token(
+            b"console=ttyS0 aegis.product=1 quiet"
+        ));
+        // Whole-word only: a longer token containing it does not
+        // count (the substring accident), nor a different value.
+        assert!(!cmdline_has_product_token(b"xaegis.product=1"));
+        assert!(!cmdline_has_product_token(b"aegis.product=0"));
+        assert!(!cmdline_has_product_token(b"aegis.product=12"));
+        // Absent / empty / separators-only.
+        assert!(!cmdline_has_product_token(b""));
+        assert!(!cmdline_has_product_token(b"console=ttyS0"));
+        assert!(!cmdline_has_product_token(b"   "));
+        // The token at the very end of a full-width line (the
+        // boundary the bounded copy must not clip into a false
+        // positive).
+        let mut full = [b'x'; MAX_CMDLINE];
+        let tok = b" aegis.product=1";
+        full[MAX_CMDLINE - tok.len()..].copy_from_slice(tok);
+        assert!(cmdline_has_product_token(&full));
     }
 
     #[test]
