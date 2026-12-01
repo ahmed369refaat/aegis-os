@@ -49,7 +49,7 @@ image does not ship them at all.)
 
 | What | Why blocked | The exact next step (recorded in the ADR) |
 |----|----|----|
-| The aarch64 virtio-blk QUEUE bring-up (R5) | `QueueNumMax` reads 0 after four corrected disciplines under this QEMU's force-legacy virtio-mmio | ADR-0059: one session with `force-legacy=false` (the v2 register file) or reading QEMU's virtio-mmio arm for offset 0x034 — the claim half (transport scan finds the device at window 31, qtree-pinned) is LIVE |
+| The aarch64 virtio-blk QUEUE bring-up (R5→R7-B) | **BROKEN OPEN (R7-B, ADR-0065)**: the R5 root cause was the register offsets, not the transport — the canonical file (linux/virtio_mmio.h, live-probed) is now the driver's; the bring-up runs end to end (negotiate VERSION_1 → split addresses → QUEUE_READY → notify → the device processes the request, QEMU-trace-proven). **BLOCKED-2**: the backend read returns IOERR in this sandbox's QEMU 10.0.13+ds (image/backend/AIO/ioeventfd all ruled out live) — the next session's exact steps are in ADR-0065 |
 | The NVIDIA GPU driver (R3-B) | the donated consumer card is absent from this sandbox; the claim/containment discipline is live, the workload is not | ADR-0057: the honest BLOCKED — hardware the environment simply does not hold |
 
 ## The launch image (what a v1 user actually boots)

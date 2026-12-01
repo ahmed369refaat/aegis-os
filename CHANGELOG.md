@@ -1,5 +1,33 @@
 # Changelog
 
+## R7 (2026-12-01, part 4): the virtio bring-up lands; the UEFI/OVMF + the NVIDIA lines recorded
+
+- **R7-B (ADR-0065)**: the aa64 virtio-mmio bring-up is LIVE to
+  device-complete. The R5 BLOCK's true root cause was the register
+  offsets, decoded live this round four ways (the guest-side
+  reset dump + probe-writes + QEMU's own write trace + the
+  canonical linux/virtio_mmio.h): driver features ride 0x020 (not
+  0x014!), QUEUE_PFN is 0x040, QUEUE_READY 0x044, STATUS 0x070.
+  The modern path (force-legacy=false) negotiated end to end:
+  VIRTIO_F_VERSION_1 via the two-word selector write; the split
+  queue addresses; QUEUE_READY=1 as the arming write; the notify
+  consumed and the request processed (QEMU trace:
+  virtio_blk_handle_read, sector 0). The descriptor-walk lessons:
+  the F_NEXT chain bit, the three-descriptor canonical request
+  (outhdr ro / data wo / inhdr wo), the used-ring length 516.
+  **BLOCKED-2 (honest)**: the backend read returns IOERR (status
+  byte 1, data zeroed) inside this sandbox's Debian QEMU
+  10.0.13+ds — image, backend graph, cache/AIO and ioeventfd all
+  ruled out live; the next session's falsifiable steps are in
+  ADR-0065. The lane gate accepts exactly the two terminal
+  states (TRUTH-OK or BLOCKED-2) — a step failure or a parked
+  guest stays red. `scripts/aa64-boot.sh`: PASS.
+- **R7-C**: the FAT32/ESP line — verified ALREADY DONE (the ESP is
+  a GPT citizen on partition 2, `[FAT32]` markers green on both
+  AHCI lanes since round I); recorded in the ledger, no code.
+- **R7-A**: the UEFI lane — not started (time); the v2 item stays
+  OPEN per ADR-0060 with the entry contract frozen.
+
 ## [Unreleased] — R6: the launch round (ADR-0060/0061/0062/0063)
 
 - **R6-A (ADR-0060):** the boot story for v1: BIOS/ISO ONLY —

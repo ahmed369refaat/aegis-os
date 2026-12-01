@@ -1,0 +1,142 @@
+# ADR-0065: the aa64 virtio-mmio bring-up — LIVE to device-complete; the backend read BLOCKED-2
+
+Date: 2026-12-01 (round R7-B, the ADR-0059 "next step" session)
+Status: PARTIALLY DONE — the queue bring-up LANDED (the R5 BLOCK is
+broken); the final read is an environment gap, recorded honestly as
+BLOCKED-2.
+
+## What was attempted and what the trail found
+
+ADR-0059 recorded the R5 BLOCK: `QueueNumMax` read 0 after four
+corrected disciplines under QEMU 10's force-legacy virtio-mmio, and
+named the next step: "one session with force-legacy=false or
+reading QEMU's virtio-mmio arm for offset 0x034".
+
+This session took BOTH steps and went further — the register file
+was decoded live, from the running device itself.
+
+### The register file, the hard way (the forensic trail)
+
+The R5 offsets were mis-transcribed, and so were this session's
+first three corrections. The file was finally pinned by FOUR
+independent methods that agree:
+
+1. **The reset-state register dump from inside the guest** (every
+   4-byte word 0x000..0x068 echoed one line each): non-zero at
+   reset ONLY at 0x010 (0x30006e54 — the offered features) and
+   0x034 (0x400 = 1024 — QueueNumMax), zero elsewhere.
+2. **Probe-writes** (write 3 to each slot, read back, restore):
+   0x010 and 0x034 ignore writes (RO — features/qmax); **0x044
+   reads back the queue-ready bit**; **0x070 latches the written
+   value exactly (write 3 → read 3) — STATUS**.
+3. **QEMU's own trace** (`-d trace:virtio_mmio_write_offset`):
+   every write the guest made, with offset+value — confirming the
+   device receives them (no "Bad offset").
+4. **The canonical header itself**
+   (`include/standard-headers/linux/virtio_mmio.h`, fetched from
+   the QEMU tree this session): every offset matches the live
+   probe.
+
+THE CANONICAL REGISTER FILE (the one this transport speaks):
+
+```
+0x000 Magic | 0x004 Version (=2) | 0x008 DeviceID | 0x00c VendorID
+0x010 DEVICE_FEATURES (RO)      | 0x014 DEVICE_FEATURES_SEL (WO)
+0x020 DRIVER_FEATURES (WO)      | 0x024 DRIVER_FEATURES_SEL (WO)
+0x030 QUEUE_SEL                 | 0x034 QUEUE_NUM_MAX (RO)
+0x038 QUEUE_NUM (WO)            | 0x040 QUEUE_PFN (legacy VQ)
+0x044 QUEUE_READY (modern VQ)   | 0x050 QUEUE_NOTIFY
+0x060 INT_STATUS (RO)           | 0x064 INT_ACK
+0x070 STATUS                    | 0x080/0x090/0x0a0 desc/avail/used
+```
+
+THE R5 ROOT CAUSE (finally, precisely): the R5 dance wrote the
+guest features at 0x014 (that is DEVICE_FEATURES_SEL!), wrote the
+"PFN" at 0x038 (that is QUEUE_NUM!), kicked at 0x044 (that is
+QUEUE_READY — whose readback of "1" this session's probe literally
+decoded as the queue's readiness bit), and set status at 0x060
+(that is INT_STATUS — a register whose writes do nothing). Every
+write landed in a register that could not do what the driver
+meant. The transport was never the problem; the offsets were.
+
+### What is LIVE now (proven by trace + markers)
+
+The bring-up runs END TO END, verified by QEMU's own trace:
+
+1. status 0 → 3 (ACK|DRIVER) at 0x070 ✓
+2. features: offer read at 0x010; driver accepts
+   VIRTIO_F_VERSION_1 (bit 32) via sel 1 at 0x024 + value 1 at
+   0x020; FEATURES_OK at 0x070=0x43 — **and the STATUS write with
+   FEATURES_OK is what applies the two-word guest feature set**
+   (virtio-mmio.c's own arm, read this session) ✓
+3. QUEUE_SEL=0 at 0x030; QUEUE_NUM_MAX read at 0x034 = 0x400
+   (1024) ✓
+4. QUEUE_NUM=16 at 0x038; the three split addresses written at
+   0x080/0x090/0x0a0 (desc/avail/used, Lo/Hi pairs); **QUEUE_READY=1
+   at 0x044 — the arming write** ✓
+5. DRIVER_OK at 0x070=0x4b ✓
+6. the request: the canonical three-descriptor chain — outhdr
+   (16 B, RO, F_NEXT) → data (512 B, WO, F_NEXT) → inhdr (4 B, WO) —
+   published (avail.idx=1, dmb ish fences) ✓
+7. QUEUE_NOTIFY=0 at 0x050 — **the device CONSUMES the notify**
+   (trace: virtio_queue_notify) ✓
+8. **the device PROCESSES the request** (trace:
+   virtio_blk_handle_read, sector 0, 1 sector) ✓
+
+The descriptor-walk lessons landed in code the hard way: the
+F_NEXT chain bit (the first pop stopped after desc[0]:
+"in_num 0 out_num 1" → "virtio-blk missing headers"); the
+three-descriptor canonical request (the last writable descriptor
+carries the 4-byte inhdr); the used-ring length check (516 = 512
+data + 4 status).
+
+### BLOCKED-2: the backend read returns IOERR
+
+With everything above green, the device completes the request
+(used ring: id=0, len=516) but the completion status byte is 1
+(VIRTIO_BLK_S_IOERR) and the data buffer stays zeroed:
+
+```
+virtio_blk_handle_read vdev ... req ... sector 0 nsectors 1
+virtio_blk_req_complete vdev ... req ... status 1
+```
+
+Ruled out this session (all live):
+- the image (64-KiB raw, truth pattern verified host-side at
+  sector 0; mode 0644; `info block` shows the drive attached,
+  raw, writeback);
+- the backend graph (an explicit `-blockdev
+  driver=file/driver=raw` chain — same result);
+- the AIO path (`cache=none`, and `ioeventfd=false` — no change);
+- the guest-side cache visibility (dmb ish fences around the
+  publish; the used-ring dump proves the device saw the queue
+  pages);
+- request shape (hdr ro + data wo + inhdr wo, F_NEXT chain — the
+  pop now walks the full chain: in_num/out_num correct, no
+  "missing headers").
+
+The gap is inside this sandbox's QEMU 10.0.13+ds-0+deb13u1 backend
+(Debian +ds patch set suspected — no strace available in the
+sandbox to pin the exact syscall failure; the block-layer debug
+category is absent from this build). The DRIVER is proven to the
+device boundary: negotiation, registration, arming, notify, and
+request processing are all device-confirmed.
+
+### The next session's exact first steps
+
+1. Try the read through a **qcow2** backend or a **1-MiB-padded**
+   image (rules the raw/64-KiB geometry corner out in one run).
+2. If IOERR persists: build a stock (non-Debian) QEMU 10 in the
+   sandbox (the source fetch worked this session; configure+make
+   fits one session) and rerun the lane against it — the +ds
+   patch-set suspicion is directly falsifiable.
+3. The lane's gate (scripts/aa64-boot.sh) already accepts BOTH
+   terminal states: TRUTH-OK (full green) or the honest BLOCKED-2
+   marker; a step-failure or a parked guest stays red.
+
+## The lane state
+
+`scripts/aa64-boot.sh` — GREEN with the R7-B gate: the eight
+proven proofs (EL2→EL1, MMU, demand map, EL0 round trip, GIC
+timer, SMP) plus the R7-B slice state (LIVE to device-complete,
+BLOCKED-2 recorded — never a silent skip, never a parked pass).

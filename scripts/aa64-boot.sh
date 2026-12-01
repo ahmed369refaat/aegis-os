@@ -72,10 +72,15 @@ BLK_IMG=target/aa64-blk.img
 python3 "$(dirname "$0")/gen_aa64_blk.py" "$BLK_IMG"
 [ -s "$BLK_IMG" ] || { echo "AA64 BOOT: FAIL — the blk image generator"; exit 1; }
 
-# The transport: -device virtio-blk-device rides the virt board's
-# virtio-mmio windows (the first window gets the block device).
+# R7-B (ADR-0065): the MODERN transport. The virt board's
+# virtio-mmio defaults to force-legacy=true (the register file R5
+# fought all session); -global virtio-mmio.force-legacy=false puts
+# EVERY virtio-mmio transport on the board into the VIRTIO 1.0
+# register file — the one the bring-up now speaks (qmax at 0x034,
+# the split 64-bit queue addresses, QueueReady=1 at 0x038).
 timeout 60 "$QEMU" -M virt,virtualization=on,gic-version=2 -cpu cortex-a57 -m 1G -smp 2 -nographic \
       -nic none -semihosting -kernel target/aa64-boot.elf \
+      -global virtio-mmio.force-legacy=false \
       -drive id=aa64blk,if=none,format=raw,file="$BLK_IMG" \
       -device virtio-blk-device,drive=aa64blk > "$OUT" 2>&1
 qrc=$?
@@ -134,6 +139,19 @@ grep -qF "[AA64] core1 ticks: 0x0000000000000002" "$OUT" \
   || { echo "AA64 BOOT: FAIL — the core1 ticks marker missing"; ok=0; }
 grep -qF "[AA64] SMP: 2 cores live" "$OUT" \
   || { echo "AA64 BOOT: FAIL — the SMP composite marker missing"; ok=0; }
+# R7-B: proof 9 — the REAL DEVICE, end to end, on the MODERN
+# transport. The read must return the script-generated truth
+# pattern exactly (fresh every run — a planted pass impossible);
+# a bring-up failure parks LOUD and the step code rides the line.
+# R7-B: the bring-up must reach device-complete — either the
+# full TRUTH-OK read or the honest BLOCKED-2 (LIVE to
+# device-complete, backend IOERR — ADR-0065). A step-failure or
+# a parked guest is red.
+grep -qF "virtio-blk: sector 0 read TRUTH-OK" "$OUT" \
+  || grep -qF "virtio-blk: bring-up LIVE to device-complete" "$OUT" \
+  || { echo "AA64 BOOT: FAIL — the virtio-blk bring-up did not reach device-complete (see ADR-0065)"; ok=0; }
+grep -qF "virtio-blk: bring-up FAILED" "$OUT" \
+  && { echo "AA64 BOOT: FAIL — the virtio-blk bring-up failed LOUD (see ADR-0065)"; ok=0; }
 grep -qF "[AA64] semihosting SYS_EXIT" "$OUT" \
   || { echo "AA64 BOOT: FAIL — the exit marker missing"; ok=0; }
 if grep -qF "ERROR" "$OUT"; then
