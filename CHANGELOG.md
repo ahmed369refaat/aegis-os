@@ -1,5 +1,36 @@
 # Changelog
 
+## [Unreleased] — the R3-A/R3-B slice: the driver expansion — e1000e driven, NVIDIA honestly BLOCKED
+
+- R3-A-1 the Intel NIC family beyond e1000: QEMU models e1000e
+  (82574L, 8086:10D3) and igb (82576); the live probe found the
+  EXISTING e1k driver — unchanged — drives the e1000e to a full
+  DHCP TX→slirp→RX round trip through the IOMMU (the legacy
+  register map is the same set the 82574L answers). The gap was the
+  log's honesty, not the driver: the NEW silicon-id witness names
+  the PCI id that answered (silicon=0x…10d3), and the NEW
+  --verify-e1000e lane greps it + the OFFER line. The e1000 lanes
+  stay green untouched.
+- R3-A items 2-4 (named for the ledger): NVMe multi-queue, AHCI,
+  the HDA ring-3 domain, and the staged virtio-gpu display path are
+  all already live on their lanes — an i915-class BAR probe has no
+  QEMU model, the honest display scope is virtio-gpu (Stage 2).
+- R3-B NVIDIA: BLOCKED stated as fact (this QEMU models no 0x10DE
+  function; no vfio in CI) with the slice the mission asks kept:
+  identity (vendor AND class, four shapes), the SHARED claim gate
+  (endpoint + live IOMMU + no RMRR; bridge/RMRR/absent each refuse
+  typed), the stage-1 probe bounds (in-window bounded reads pass;
+  out-of-window and edge-straddles refused BEFORE any bus cycle; no
+  write arm at stage 1), and the greppable BLOCKED tripwire — the
+  day silicon appears the marker stops printing and the lane goes
+  red, forcing the written claim arm to run.
+- Found live: strutil::hex's own 0x prefix doubled with a
+  hand-written one (0x0x) — the new lane's grep caught it on its
+  first run; it now matches the printed form exactly.
+- --verify-e1000e: BOOT VERIFY: PASS (49 s). --verify-q35: PASS
+  (the NVD BLOCKED marker in its greps). Workspace 1023/0 (+3:
+  nvdom's tests). fmt clean.
+
 ## [Unreleased] — the R2 slice: SMP beyond AP-up — the second CPU does real work
 
 - The AP work queue (R2-1/R2-2): a bounded SPSC ring of work items,

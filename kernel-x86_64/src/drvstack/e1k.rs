@@ -181,6 +181,17 @@ pub(crate) fn e1k_step<const N: usize>(
         }
     }
     let mac_str = core::str::from_utf8(&macs).unwrap_or("??");
+    // R3-A (ADR-0057): the silicon-id witness. The driver was written
+    // against the 82540EM (QEMU's e1000, device id 0x100E) — the
+    // register map it drives (STATUS/RCTL/TCTL/RDBAL/…TDH/TDT/RAL/RAH)
+    // is the SAME legacy set the 82574L (e1000e, 0x10D3) and the
+    // 82576 (igb) implement, so the SAME driver claims the whole
+    // family — but the boot log must SAY which silicon answered, not
+    // imply 0x100E is what ran. The probe above found the e1000e's
+    // full DHCP round trip already green through this driver; this
+    // line turns that from an accident into a named, greppable fact.
+    let mut idbuf = [0u8; 18];
+    let pci_id = dev.device;
     line(
         out,
         &[
@@ -188,6 +199,8 @@ pub(crate) fn e1k_step<const N: usize>(
             mac_str,
             " link=",
             if link_up { "UP" } else { "DOWN" },
+            " silicon=",
+            strutil::hex(u64::from(pci_id), &mut idbuf),
         ],
     );
 

@@ -35,6 +35,7 @@ mod legacy;
 mod e1kdom;
 pub(crate) mod netdata;
 mod netutil;
+mod nvdom;
 mod nvme;
 mod nvmedom;
 mod pci;
@@ -162,6 +163,11 @@ pub fn driver_stack_step<const N: usize>(
                 // it all back down before the e1k steps).
                 tcpip::tcpip_step(k, pool, out, &mut broker, &inv);
                 e1k::e1k_step(k, pool, out, &mut broker, &inv);
+                // R3-B (ADR-0057): the NVIDIA status step — the honest
+                // BLOCKED marker on every current lane (no 0x10DE
+                // function exists here), the claim gate the day one
+                // does.
+                nvdom::nvdom_step(out, &inv);
                 e1k::e1k_cross_device_probe_step(k, pool, out, &mut broker, &inv);
                 // K26: the THIRD migrated driver — the e1000. Runs
                 // AFTER the ring-0 proof and the cross-device probe:

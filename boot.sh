@@ -530,6 +530,7 @@ case "${1:-}" in
       "[TLS] hostile containment: 2 of 2 impostors refused, teardown clean"  # both named refusals + the clean teardown
       "[FAT32] HELLO.ESP (cluster 3, 1200 bytes, 3 clusters): \"HEAD:AEGIS-FAT32:\"…\":TAIL-OK\" ← read-only FAT32 over AHCI"  # the ESP mount LIVE on the same port (GPT partition 2, the chain walk proven)
       "[E1K] teardown dom"  # ADR-0018
+      "[NVD] NVIDIA: BLOCKED — no 0x10DE display function on this machine (QEMU models none; no vfio in CI). Claim/containment host-tested (ADR-0057); the gate runs on real silicon unchanged"
       "[GFX] VBE 640x480x32 linear"  # the mode engaged
       "[RTC] 2026-"  # the MC146818 read the host clock
       "[VNET] teardown dom"  # ADR-0018
@@ -574,6 +575,28 @@ case "${1:-}" in
     MODE=product
     QEMU_TIMEOUT_PRODUCT=45
     EXTRA_GREPS=()
+    ;;
+  # R3-A/1 (ADR-0057): the e1000e lane — the Intel NIC family
+  # BEYOND e1000. QEMU's e1000e (82574L, PCI id 8086:10d3) is driven
+  # by the SAME driver the e1000 lane proves: the legacy register map
+  # (STATUS/RCTL/TCTL/RDBAL..TDT/RAL/RAH) the 82540EM implements is
+  # the same set the 82574L answers, and the live probe confirmed the
+  # full DHCP TX→slirp→RX round trip through the IOMMU on this
+  # silicon BEFORE the lane was written. The lane's greps pin the
+  # silicon-id witness (10d3) so the log can never imply 0x100E ran.
+  --verify-e1000e)
+    MODE=verify
+    MACHINE_ARGS=(-machine q35 -cpu max -m 128M
+                  -device intel-iommu,intremap=off
+                  -netdev user,id=n1
+                  -device e1000e,netdev=n1
+                  -drive id=sd0,if=none,format=raw,file=target/sdisk0.img
+                  -device ahci,id=ahci0
+                  -device ide-hd,drive=sd0,bus=ahci0.0)
+    EXTRA_GREPS=(
+      "[E1K] alive: MAC=52:54:00:12:34:56 link=UP silicon=0x00000000000010d3"
+      "[E1K] RX: 590 bytes — DHCP OFFER yiaddr=10.0.2.15 server=10.0.2.2 ← FULL TX→slirp→RX round trip through the IOMMU"
+    )
     ;;
   --verify-smp)
     MODE=verify
@@ -922,7 +945,7 @@ if [ "$MODE" = "verify" ]; then
   # work on the AP it hit the 60 s default mid-E1). Same treatment
   # as q35/ir/persist before it: a budget that fits the lane's real
   # cost.
-  if [ "${1:-}" = "--verify-smp" ]; then
+  if [ "${1:-}" = "--verify-smp" ] || [ "${1:-}" = "--verify-e1000e" ]; then
     QEMU_TIMEOUT=600
   fi
   # The GPU lane: the whole kmain (the syscall audit) before the driver
