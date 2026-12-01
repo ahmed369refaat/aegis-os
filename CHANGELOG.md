@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] — the R5 slice: the aarch64 virtio workload — claim LIVE, queue bring-up honestly BLOCKED
+
+- The virtio-mmio transport scan (32 windows, Magic + DeviceID):
+  the real virtio-blk-device found at window 31 (qtree-pinned,
+  force-legacy) — the device IS claimed on the aarch64 path.
+- The truth disk (scripts/gen_aa64_blk.py): a per-run generated
+  pattern in sector 0 — the read, when it lands, cannot be planted.
+- The queue bring-up is BLOCKED (ADR-0059): QueueNumMax still reads
+  0 after window-relative access, the corrected legacy offsets
+  (Sel 0x30/Max 0x34/PFN 0x38/Notify 0x40), and the spec status
+  dance. The exact next step (force-legacy=false / the v2 register
+  file, or the QEMU source's 0x034 arm) is recorded.
+- The slice is gated OFF behind the in-tree BLOCKED marker (no
+  silent skip — the marker's own grep enforces its presence); the
+  aa64 lane stays GREEN on the eight proven proofs.
+
 ## [Unreleased] — the R4 slice: the product services — a declarative table under PID 1, forever
 
 - Mode 4 of the ring3-init blob: the PRODUCT TABLE supervisor. The

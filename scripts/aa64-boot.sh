@@ -62,8 +62,22 @@ rustc --edition 2021 --crate-name aa64_boot --crate-type=lib --emit=obj \
 
 OUT=/tmp/aa64-boot.out
 rm -f "$OUT"
+
+# R5: the REAL DEVICE — a virtio-mmio BLOCK device with a 64-KiB raw
+# image whose sector 0 carries the aa64 truth pattern (15-char magic +
+# NUL, then the position byte for the rest of the 512). The kernel's
+# virtio slice must read those exact bytes back — a planted success is
+# impossible: the pattern is generated here, fresh, every run.
+BLK_IMG=target/aa64-blk.img
+python3 "$(dirname "$0")/gen_aa64_blk.py" "$BLK_IMG"
+[ -s "$BLK_IMG" ] || { echo "AA64 BOOT: FAIL — the blk image generator"; exit 1; }
+
+# The transport: -device virtio-blk-device rides the virt board's
+# virtio-mmio windows (the first window gets the block device).
 timeout 60 "$QEMU" -M virt,virtualization=on,gic-version=2 -cpu cortex-a57 -m 1G -smp 2 -nographic \
-      -nic none -semihosting -kernel target/aa64-boot.elf > "$OUT" 2>&1
+      -nic none -semihosting -kernel target/aa64-boot.elf \
+      -drive id=aa64blk,if=none,format=raw,file="$BLK_IMG" \
+      -device virtio-blk-device,drive=aa64blk > "$OUT" 2>&1
 qrc=$?
 if [ $qrc -ne 0 ]; then
   echo "AA64 BOOT: FAIL — qemu rc=$qrc (expected the semihosting exit 0)"; cat "$OUT"; exit 1

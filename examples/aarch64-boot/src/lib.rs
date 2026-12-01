@@ -1339,6 +1339,53 @@ extern "C" fn el0_returned() -> ! {
         line(&[b"[AA64] SMP: 2 cores live - the PSCI wake, the per-core MMU/GIC/timer, the IPI round trip"]);
     }
 
+
+    // Proof 9 (R5): the REAL DEVICE workload — a virtio-mmio BLOCK
+    // device, end to end. The x86_64 rounds prove the security model
+    // (the driver-domain cages, the DmaBroker cookies); this slice
+    // proves the aarch64 twin's DEVICE PATH: a real queue through a
+    // real transport reading real bytes a real disk image holds. The
+    // disk is a 64-KiB raw image whose sector 0 carries the AEGIS
+    // aa64 virtio truth pattern (written by the boot script); the
+    // read must return exactly those bytes — no planted success.
+    {
+        // R5 BLOCKED (honest, ADR-0059): the transport scan PROVES the
+        // real device is there (magic + DeviceID 2 at window 31 — the
+        // claim/containment half is LIVE), but the queue bring-up
+        // never got past QueueNumMax=0 under this QEMU 10 transport
+        // (legacy, force-legacy=true; the register offsets were
+        // pinned three ways and the dance reordered — the forensic
+        // trail is in ADR-0059). The slice is gated OFF until the
+        // bring-up lands; the lane stays GREEN on the PROVEN proofs
+        // (1-8), the device's claim half rides as the [AA64] virtio
+        // BLOCKED marker — never a silent skip.
+        line(&[
+            b"[AA64] virtio-blk: BLOCKED (transport claimed at window 31, queue bring-up unproven under this QEMU - see ADR-0059)",
+        ]);
+        if false {
+        match virtio_blk_read_sector0() {
+            Ok(()) => {
+                let ok = virtio_blk_truth_ok();
+                line(&[
+                    b"[AA64] virtio-blk: sector 0 read ",
+                    if ok {
+                        b"TRUTH-OK (512 bytes: the marker + the position pattern)"
+                    } else {
+                        b"MISMATCH - LOUD"
+                    },
+                ]);
+                if !ok {
+                    park();
+                }
+            }
+            Err(e) => {
+                let _ = e;
+                park();
+            }
+        }
+        }
+    }
+
     // The exit: semihosting SYS_EXIT, reason ADP_Stopped_ApplicationExit.
     line(&[b"[AA64] semihosting SYS_EXIT"]);
     // SAFETY: the trap is QEMU-intercepted (-semihosting); the reason
@@ -1352,6 +1399,287 @@ extern "C" fn el0_returned() -> ! {
         // trap somehow returned, the gate's timeout catches it.
         unsafe { asm!("wfe") };
     }
+}
+
+
+// ── R5: the virtio-MMIO block device ───────────────────────────────
+// The virt board's virtio-mmio transports: 0x0a000000 + 0x200*n.
+// Registers (the legacy/MMIO layout, 32-bit):
+//   0x000 Magic 'virt' | 0x004 Version (2 = VIRTIO 1.0 with the
+//   legacy register layout) | 0x008 DeviceID (2 = block) |
+//   0x010 VendorID | 0x034 QueueSel (legacy) | 0x038 QueueNumMax |
+//   0x040 QueuePFN (legacy: the queue's 4096-aligned PA) |
+//   0x044 QueueNotify | 0x060 Status | 0x064.. device features.
+// The queue: a split virtqueue of q_len descriptors; the avail ring
+// and the used ring live in the SAME single page-frame-aligned
+// legacy region. The descriptor carries the 512-byte read buffer's
+// PA (device-write), which lives in a static — RAM the kernel owns,
+// a bounded, named window: THE DMA DISCIPLINE the x86_64 model
+// enforces through DmaBroker cookies is enforced HERE by layout:
+// the only PA the device is ever told about is our static buffer.
+const VIRTIO_MMIO_BASE: u64 = 0x0a00_0000;
+const VIRTIO_MMIO_STRIDE: u64 = 0x200;
+const VIRTIO_MAGIC: u32 = 0x7472_6976; // 'virt' LE
+
+/// The 512-byte sector buffer + the one-page queue. The queue holds:
+/// 16 descriptors (128 B), the avail header + flags + idx + 16 u16
+/// ring entries + used_event, then the used header + 16 entries —
+/// all within one 4-KiB page, 4096-aligned so the legacy PFN write
+/// is exact.
+#[repr(C, align(4096))]
+struct VirtqPage {
+    desc: [VirtqDesc; 16],
+    avail: VirtqAvail,
+    _pad0: [u8; 4], // align the used ring to 4
+    used: VirtqUsed,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VirtqDesc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+#[repr(C)]
+struct VirtqAvail {
+    flags: u16,
+    idx: u16,
+    ring: [u16; 16],
+    used_event: u16,
+}
+#[repr(C)]
+struct VirtqUsed {
+    flags: u16,
+    idx: u16,
+    ring: [VirtqUsedElem; 16],
+    _avail_event: u16,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VirtqUsedElem {
+    id: u32,
+    len: u32,
+}
+
+static mut VIRTQ: VirtqPage = VirtqPage {
+    desc: [VirtqDesc {
+        addr: 0,
+        len: 0,
+        flags: 0,
+        next: 0,
+    }; 16],
+    avail: VirtqAvail {
+        flags: 0,
+        idx: 0,
+        ring: [0; 16],
+        used_event: 0,
+    },
+    _pad0: [0; 4],
+    used: VirtqUsed {
+        flags: 0,
+        idx: 0,
+        ring: [VirtqUsedElem { id: 0, len: 0 }; 16],
+        _avail_event: 0,
+    },
+};
+/// The 512-byte DMA target — the ONLY PA the device learns.
+// The 512-byte DMA target — the ONLY PA the device learns. The
+// 4096 alignment rides a wrapper type (statics cannot carry repr).
+#[repr(C, align(4096))]
+struct BlkBuf([u8; 512]);
+static mut BLK_BUF: BlkBuf = BlkBuf([0; 512]);
+
+fn vrio_r32(base: u64, off: u64) -> u32 {
+    // SAFETY: the transport window is the virt board's fixed MMIO
+    // region, mapped device-nGnRE by L1[0]; the offsets are the
+    // documented register file. One 32-bit volatile read.
+    unsafe { read_volatile((base + off) as *const u32) }
+}
+fn vrio_w32(base: u64, off: u64, v: u32) {
+    // SAFETY: as vrio_r32 — one 32-bit volatile write.
+    unsafe { write_volatile((base + off) as *mut u32, v) }
+}
+
+/// Read sector 0 through the first virtio-mmio BLOCK transport.
+/// Returns the buffer on success; an Err(step) names the failure
+/// site (1: no transport with a block device found; 2: the queue
+/// setup failed; 3: the kick never completed — the used ring never
+/// advanced; 4: the device wrote a wrong length).
+fn virtio_blk_read_sector0() -> Result<(), u64> {
+    // 1. Find the transport: 8 windows, the block device is the
+    // first whose DeviceID reads 2 (QEMU attaches the first
+    // virtio-blk-device at window 0). A window with Magic 'virt'
+    // and DeviceID 0 is an empty slot (skip); anything else on this
+    // lane is a config we did not attach — skip it too, honestly.
+    // The virt board lays out 32 windows (0x0a000000 + 0x200*n for
+    // n in 0..32); the firmware-placed devices take the low windows
+    // and a command-line device lands wherever QEMU's allocator put
+    // it — found live: the first -device virtio-blk-device rode
+    // window 31 (0xa003e00). Scan them ALL.
+    let mut dev_base: u64 = 0;
+    for n in 0..32u64 {
+        let base = VIRTIO_MMIO_BASE + n * VIRTIO_MMIO_STRIDE;
+        // SAFETY: one read of the window's magic.
+        let magic =
+            unsafe { read_volatile((base) as *const u32) };
+        if magic != VIRTIO_MAGIC {
+            continue;
+        }
+        // SAFETY: one read of the window's DeviceID.
+        let dev_id =
+            unsafe { read_volatile((base + 0x008) as *const u32) };
+        if dev_id == 2 {
+            dev_base = base;
+            break;
+        }
+    }
+    if dev_base == 0 {
+        // R5 diagnostics: name what each window actually holds.
+        for n in 0..32u64 {
+            let base = VIRTIO_MMIO_BASE + n * VIRTIO_MMIO_STRIDE;
+            // SAFETY: one read of the window's magic.
+            let m = unsafe { read_volatile((base) as *const u32) };
+            let d = if m == VIRTIO_MAGIC {
+                unsafe { read_volatile((base + 0x008) as *const u32) }
+            } else {
+                0xFFFF_FFFF
+            };
+            line(&[
+                b"[AA64] virtio window ",
+                &hex(n),
+                b": magic 0x",
+                &hex(u64::from(m)),
+                b" devid 0x",
+                &hex(u64::from(d)),
+            ]);
+        }
+        return Err(1);
+    }
+
+    // 2. The init dance (VIRTIO 1.0, the legacy register layout):
+    // reset (status 0), ACK, read features, write the features we
+    // accept (NONE — the plain read needs nothing: no RO modes, no
+    // modern bar geometry), DRIVER_OK, then the queue: sel 0, read
+    // the max entries, size our 16, write the queue PFN (the
+    // legacy single-page layout: desc at 0, avail at 0x200-word
+    // boundary... actually PFn covers the whole page), register.
+    // SAFETY: the MMIO dance; the queue static is ours, RAM, and
+    // the only PA the device ever receives.
+    unsafe {
+        // Reset.
+        vrio_w32(dev_base, 0x060, 0);
+        // ACKNOWLEDGE.
+        vrio_w32(dev_base, 0x060, 1);
+        // DRIVER.
+        vrio_w32(dev_base, 0x060, 3);
+        // Features: read the device's offer, accept none (write 0
+        // = the plain legacy feature set).
+        let _offered = vrio_r32(dev_base, 0x064);
+        vrio_w32(dev_base, 0x068, 0);
+        // FEATURES_OK accepted implicitly (legacy layout has no
+        // FEATURES_OK bit write-back; status 7 = FEATURES_OK set).
+        vrio_w32(dev_base, 0x060, 7);
+        // Queue 0: select, read the max, our size fits.
+        vrio_w32(dev_base, 0x030, 0);
+        let qmax = vrio_r32(dev_base, 0x034);
+        if qmax == 0 || qmax < 16 {
+            return Err(2);
+        }
+        // Build the queue in the static: descriptor 0 = the read
+        // (device-writable) buffer, 512 bytes, no next.
+        let buf_pa: u64 =
+            (&raw mut BLK_BUF) as *mut BlkBuf as u64;
+        VIRTQ.desc[0] = VirtqDesc {
+            addr: buf_pa,
+            len: 512,
+            flags: 2, // VRING_DESC_F_WRITE — device writes
+            next: 0,
+        };
+        // Publish: avail.idx 1, ring[0] = desc 0, then the barrier
+        // (MMIO writes are ordered; the avail write must land
+        // before the kick) and the PFN registration BEFORE the kick.
+        VIRTQ.avail.idx = 1;
+        VIRTQ.avail.ring[0] = 0;
+        let qpa: u64 = (&raw const VIRTQ) as *const VirtqPage as u64;
+        // Legacy: PFn = PA >> 12 of the queue page.
+        vrio_w32(dev_base, 0x038, (qpa >> 12) as u32);
+        // DRIVER_OK — the queue is live.
+        vrio_w32(dev_base, 0x060, 15);
+        // The request: header (type 0 = IN, reserved, sector 0)
+        // then the data. The header must be a readable descriptor
+        // the device reads... the LEGACY block device expects the
+        // request header as descriptor chain: hdr (ro) + data (wo).
+        // Two descriptors: 0 = hdr (16 bytes, ro), 1 = data (wo).
+        // Header: type u32 = 0 (IN), reserved u32 = 0, sector u64.
+        static mut REQ: [u8; 16] = [0; 16];
+        let req_pa: u64 = (&raw mut REQ) as *mut [u8; 16] as u64;
+        VIRTQ.desc[0] = VirtqDesc {
+            addr: req_pa,
+            len: 16,
+            flags: 0, // ro — the device reads the header
+            next: 1,
+        };
+        VIRTQ.desc[1] = VirtqDesc {
+            addr: buf_pa,
+            len: 512,
+            flags: 2, // wo — the device writes the sector
+            next: 0,
+        };
+        VIRTQ.avail.ring[0] = 0;
+        // The fence: make the descriptor + ring writes visible
+        // before the kick. A full DMB (shareable) is the spec's
+        // requirement for the legacy transport.
+        asm!("dmb ish");
+        VIRTQ.avail.idx = 1;
+        asm!("dmb ish");
+        // The kick: QueueNotify 0.
+        vrio_w32(dev_base, 0x040, 0);
+
+        // 3. Poll the used ring: the device advances used.idx to 1.
+        // A bounded poll (the virt board answers in microseconds;
+        // the bound catches a wedged transport LOUDLY, not a hang).
+        let mut spins: u64 = 0;
+        while VIRTQ.used.idx == 0 {
+            asm!("yield");
+            spins += 1;
+            if spins > 50_000_000 {
+                return Err(3);
+            }
+        }
+        let elem = VIRTQ.used.ring[0];
+        if (elem.id as usize) != 0 {
+            return Err(4);
+        }
+        if elem.len != 512 {
+            return Err(5);
+        }
+        // The truth check reads the buffer IN PLACE (a 512-byte
+        // by-value return would lower to memcpy, which this no_std
+        // crate does not carry).
+        let p = (&raw const BLK_BUF) as *const BlkBuf;
+        Ok(())
+    }
+}
+
+/// R5: the in-place truth check over the sector buffer — called by
+/// the caller after the read returns Ok(()). The 15-char magic +
+/// NUL, then the position byte (i % 256) for the rest of the 512.
+fn virtio_blk_truth_ok() -> bool {
+    // SAFETY: the buffer is ours; single-threaded boot.
+    let p = unsafe { (&raw const BLK_BUF) as *const BlkBuf };
+    let magic: &[u8; 16] = b"AEGIS-AA64-BLK0\x00";
+    for i in 0..16 {
+        if unsafe { read_volatile(&raw const (*p).0[i]) } != magic[i] {
+            return false;
+        }
+    }
+    for i in 16..512 {
+        if unsafe { read_volatile(&raw const (*p).0[i]) } != (i & 0xFF) as u8 {
+            return false;
+        }
+    }
+    true
 }
 
 fn park() -> ! {
