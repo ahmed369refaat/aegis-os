@@ -30,6 +30,7 @@
 use crate::hw;
 use crate::strutil;
 use crate::strutil::line;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The trampoline's physical page (the classic free window below the
 /// EBDA; Linux uses the same page for its own trampoline).
@@ -287,10 +288,169 @@ pub struct ApBlock {
     pub magic: u64,
 }
 
-/// The AP's entry: CPL 0, IF=0, on its own stack. Marks itself alive
-/// and parks in a hlt loop. No printing from the AP this slice (the
-/// shared UART has no lock yet — the aarch64 round's byte-interleave
-/// finding; the BSP prints the readback instead).
+// ── R2 (ADR-0056): the AP work queue ──────────────────────────────
+// A bounded, single-producer/single-consumer ring of work items,
+// index-published: the data slots carry the work, and the head/tail
+// ATOMIC INDEXES publish it. The BSP is the producer (it owns
+// `try_push`), the AP is the consumer (`try_pop`); the SPSC shape
+// means each index has exactly ONE writer, so release/acquire pairs
+// are the whole protocol — no lock, no shared mutable state, no
+// kernel-owned structure touched by both CPUs unsynchronized.
+//
+// The constraint this design honors (found by study, not by crash):
+// IST6 — the interrupt stack every vector 32..=112 gate switches to
+// — is ONE static kernel stack, not per-CPU. An AP that unmasks
+// interrupts would nest its timer ticks on the BSP's in-flight IST6
+// frames. The AP therefore keeps IF=0 FOREVER this slice and takes
+// NO interrupts: no LAPIC timer, no device vectors, no IPI handling.
+// The wake channel is the queue's tail index itself — the AP's poll
+// loop reads it with plain loads (IF=0 on both sides; the BSP's push
+// publishes with release, the AP's pop's index advance publishes
+// with release, and both observe each other through the acquire
+// pair). Per-CPU IST6 — the day the AP takes ticks — is a named
+// residual in ADR-0056.
+const WORK_SLOTS: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ApWorkItem {
+    /// The payload address (a kernel VA the BSP prepared; the AP
+    /// dereferences through ITS OWN PML4 copy — the trampoline
+    /// copied the BSP's kernel-window and direct-map entries, so
+    /// every kernel VA the BSP can reach, the AP can too).
+    pub arg: u64,
+    /// The work kind: discriminates the executor's arm.
+    pub kind: u8,
+}
+
+#[repr(C)]
+struct ApWorkRing {
+    /// Data slots. Written by the BSP BEFORE the tail publish;
+    /// read by the AP AFTER the tail acquire. Slot reuse is guarded
+    /// by the AP's head publish (the BSP's next push to the same
+    /// slot happens only after it observes head > slot).
+    slots: [ApWorkItem; WORK_SLOTS],
+    /// The AP's consume index (the next slot the AP will pop). AP-
+    /// written; the BSP acquires it before reusing a slot.
+    head: AtomicU64,
+    /// The BSP's publish index (one past the last pushed slot).
+    /// BSP-written with release; the AP acquires it to see the
+    /// slots' data.
+    tail: AtomicU64,
+    /// Monotone counters for the bring-up readback (both sides
+    /// accumulate; the BSP prints them).
+    done: AtomicU64,
+    checksum: AtomicU64,
+}
+
+static AP_WORK: ApWorkRing = ApWorkRing {
+    slots: [ApWorkItem { arg: 0, kind: 0 }; WORK_SLOTS],
+    head: AtomicU64::new(0),
+    tail: AtomicU64::new(0),
+    done: AtomicU64::new(0),
+    checksum: AtomicU64::new(0),
+};
+
+impl ApWorkRing {
+    /// The BSP's producer arm. Fails typed (false) when the ring is
+    /// full — the BSP's answer to a full queue is to WAIT (bounded
+    /// poll on head), never to drop work or overwrite.
+    fn try_push(&self, item: ApWorkItem) -> bool {
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        if t - h >= WORK_SLOTS as u64 {
+            return false; // full
+        }
+        // SAFETY: single producer (the BSP, IF=0, before the AP poll
+        // window could race a pop of an unpublished slot — the tail
+        // publish below is the visibility gate). The write goes
+        // through the raw pointer of the STATIC ring: taking a
+        // &mut of a static's field is the lint the allowlist exists
+        // to gate; the raw form says exactly what the protocol does.
+        unsafe {
+            let ring = core::ptr::addr_of!(AP_WORK) as *mut ApWorkRing;
+            let base = core::ptr::addr_of_mut!((*ring).slots) as *mut ApWorkItem;
+            let slot = base.add((t % WORK_SLOTS as u64) as usize);
+            (*slot).arg = item.arg;
+            (*slot).kind = item.kind;
+        }
+        self.tail.store(t + 1, Ordering::Release);
+        true
+    }
+
+    /// The AP's consumer arm. None when the ring is empty (the poll
+    /// loop pauses and re-reads).
+    fn try_pop(&self) -> Option<ApWorkItem> {
+        let h = self.head.load(Ordering::Relaxed);
+        let t = self.tail.load(Ordering::Acquire);
+        if h == t {
+            return None; // empty
+        }
+        // SAFETY: single consumer (the AP); the slot's data was
+        // published by the BSP's release store above, and the head
+        // advance below publishes the slot's reuse right.
+        let item = unsafe {
+            let ring = core::ptr::addr_of!(AP_WORK);
+            let base = core::ptr::addr_of!((*ring).slots) as *const ApWorkItem;
+            *base.add((h % WORK_SLOTS as u64) as usize)
+        };
+        self.head.store(h + 1, Ordering::Release);
+        Some(item)
+    }
+}
+
+/// The work kind the AP executes this slice. KIND_SCRUB: scrub the
+/// frame at `arg` (the PA) — the REAL kernel work of this round: the
+/// AP cleans freed frames the BSP hands it, work the kernel otherwise
+/// does inline (memops::scrub_frame's own comment names it the
+/// pool's discipline). The AP writes zeros through the direct map
+/// (its own PML4 copy covers it) and accumulates the checksum.
+pub const KIND_SCRUB: u8 = 1;
+
+/// The AP's executor: runs one popped item. IF=0 throughout; every
+/// access goes through the direct map the AP's own tables cover.
+fn ap_run_work(item: ApWorkItem) {
+    match item.kind {
+        KIND_SCRUB => {
+            // Scrub ONE frame: 512 qwords of zeros through the
+            // direct map, then fold the pre-scrub content into the
+            // proof checksum (the BSP compares its own expectation).
+            let va = crate::mm::direct_map::pa_to_va(item.arg);
+            let mut fold: u64 = 0;
+            for i in 0..512u64 {
+                // SAFETY: the BSP validated the PA before pushing it
+                // (pool-owned, frame-aligned); the volatile reads
+                // keep the compiler from caching the frame.
+                let q = unsafe { ((va + i * 8) as *const u64).read_volatile() };
+                fold ^= q.rotate_left((i % 31) as u32);
+            }
+            for i in 0..512u64 {
+                // SAFETY: as above — the write side of the same
+                // validated frame.
+                unsafe { ((va + i * 8) as *mut u64).write_volatile(0) };
+            }
+            // The proof trail: this item's fold joins the running
+            // checksum the BSP reads back.
+            AP_WORK
+                .checksum
+                .fetch_xor(fold.wrapping_mul(0x9E37_79B9), Ordering::Release);
+            AP_WORK.done.fetch_add(1, Ordering::Release);
+        }
+        _ => {
+            // An unknown kind is a kernel bug — the queue's protocol
+            // is internal; count it, never execute blind work.
+            AP_WORK.done.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// The AP's entry: CPL 0, IF=0, on its own stack. Marks itself alive,
+/// then enters the WORK LOOP: poll the queue, run real kernel work,
+/// pause between empties. No printing from the AP (the shared UART
+/// has no lock — the aarch64 round's byte-interleave finding; the BSP
+/// prints the readbacks). No interrupts ever: IF stays 0 forever
+/// this slice (the IST6 single-stack constraint, ADR-0056) — the
+/// AP's wake channel is the queue's tail index, not a timer.
 #[no_mangle]
 pub extern "C" fn aps_entry() -> ! {
     // SAFETY: exactly one AP (the MADT-count gate); every store is to
@@ -304,16 +464,55 @@ pub extern "C" fn aps_entry() -> ! {
         (*p).alive = 1;
         poke8(TRAMPOLINE_PA + 0x140, 1);
     }
-    // NOT hlt: under TCG -smp 2, a CPU parked in hlt holds the TCG
+    // The WORK LOOP (R2): poll-pop-run, pause on empty. NOT hlt —
+    // under TCG -smp 2 a CPU parked in hlt holds the TCG
     // round-robin token and the BSP's own hlt-based sleep steps
-    // ([M3] sleep) starved — the lane froze right after [PKG]. A
-    // pause loop keeps the vCPU cooperative in the scheduler while
-    // staying out of the kernel's way. Real hardware would use mwait
-    // (the monitor/MWAIT pair hw.rs already wraps) — this slice keeps
-    // the port-safe spin.
+    // starve (the frozen-lane lesson); a pause loop keeps the vCPU
+    // cooperative. The AP now does REAL work between the pauses.
     loop {
-        hw::pause_once();
+        match AP_WORK.try_pop() {
+            Some(item) => ap_run_work(item),
+            None => hw::pause_once(),
+        }
     }
+}
+
+// ── the BSP-side producer API ─────────────────────────────────────
+
+/// (BSP) Queue one scrub-work item for the AP. `pa` must be a
+/// validated, pool-owned, frame-aligned physical address. Returns
+/// false when the ring is full — the CALLER bounds-waits (the
+/// bring-up step below polls on the AP's head), never drops.
+#[cfg(not(test))]
+pub fn queue_scrub(pa: u64) -> bool {
+    AP_WORK.try_push(ApWorkItem {
+        arg: pa,
+        kind: KIND_SCRUB,
+    })
+}
+
+/// (BSP) The readback witnesses: how many items the AP completed and
+/// the running checksum the AP's scrub arm folded.
+#[cfg(not(test))]
+pub fn ap_work_done() -> u64 {
+    AP_WORK.done.load(Ordering::Acquire)
+}
+
+#[cfg(not(test))]
+pub fn ap_work_checksum() -> u64 {
+    AP_WORK.checksum.load(Ordering::Acquire)
+}
+
+/// (BSP) The AP's live position in the ring (head == tail means the
+/// AP drained the queue).
+#[cfg(not(test))]
+pub fn ap_work_head() -> u64 {
+    AP_WORK.head.load(Ordering::Acquire)
+}
+
+#[cfg(not(test))]
+pub fn ap_work_tail() -> u64 {
+    AP_WORK.tail.load(Ordering::Acquire)
 }
 
 // ── the BSP-side bring-up ──────────────────────────────────────────
@@ -329,6 +528,7 @@ pub(crate) fn smp_step(
     tbl_pdpt: u64,
     tbl_pd: u64,
     ap_stack_top_pa: u64,
+    ap_frames_base: u64,
 ) {
     let Some(m) = madt else {
         line(
@@ -478,6 +678,141 @@ pub(crate) fn smp_step(
     line(
         out,
         &["[SMP] 2 CPUs live (BSP runs the boot; the AP parks in hlt — the scheduler stays BSP-only this slice)"],
+    );
+
+    // ── R2 (ADR-0056): the AP does real work ──────────────────────
+    // The alive flag proved the trampoline reached Rust; THIS step
+    // proves Rust on the AP EXECUTES. The BSP pushes scrub-work items
+    // (freed-pool frames, pre-filled with a KNOWN pattern) through
+    // the lock-free SPSC ring; the AP's poll loop pops them, scrubs
+    // the frames, and folds the pre-scrub content into the checksum
+    // the BSP reads back. The proof is three-way: (a) the items
+    // complete (done == pushed), (b) the frames are actually zero
+    // (the BSP reads them back AFTER the AP's done counter covers
+    // them), and (c) the checksum matches the BSP's OWN fold of the
+    // same pattern — the work ran on the OTHER CPU, not on ours.
+    //
+    // The frames: the caller's ap_frames pool (the 8-frame set the
+    // bring-up allocated — the AP's stack consumed frame 7; frames
+    // 0..6 are free). A KNOWN pattern goes in (0xAA<<56 | frame
+    // index pattern), the expected fold is computed on THIS CPU, and
+    // the AP's scrub folds the same bytes — the equality is the
+    // work-proof.
+    // FRAMES 3..6 are the work targets: 0..2 are the AP's OWN live
+    // trampoline page tables (scrubbing the PML4 the AP is standing
+    // on kills it — the first draft of this step targeted 0..6 and
+    // would have), 7 is the AP's stack. Four free frames, four work
+    // items.
+    let mut pushed: u64 = 0;
+    let mut expect_fold: u64 = 0;
+    'push: for i in 3u64..7 {
+        let pa = ap_frames_base + i * 4096;
+        // The known pattern: one qword per 8-byte lane, (0xAA55_0000
+        // | i | lane<<32) — the BSP writes it, the AP reads it. The
+        // expected side folds with the SAME multiply the AP's
+        // checksum accumulator uses (0x9E37_79B9 — the golden-ratio
+        // constant), so the two sides agree by construction.
+        let va = crate::mm::direct_map::pa_to_va(pa);
+        let mut fold_i: u64 = 0;
+        for lane in 0..512u64 {
+            let q: u64 = 0x0000_55AA_0000_00AA | (i << 48) | (lane << 32) | i;
+            // SAFETY: pool-owned, frame-aligned, direct-mapped — the
+            // same write discipline the pool scrub itself uses.
+            unsafe { ((va + lane * 8) as *mut u64).write_volatile(q) };
+            fold_i ^= q.rotate_left((lane % 31) as u32);
+        }
+        expect_fold ^= fold_i.wrapping_mul(0x9E37_79B9);
+        // Queue the scrub of THIS frame. The ring is empty and the AP
+        // is already polling — try_push cannot fail here, but a full
+        // ring is answered with a bounded wait, never a drop.
+        let mut spins = 0u64;
+        while !queue_scrub(pa) {
+            hw::pause_once();
+            spins += 1;
+            if spins > 100_000_000 {
+                line(out, &["[SMP] AP work ring stuck — the AP is not draining"]);
+                break 'push;
+            }
+        }
+        pushed += 1;
+    }
+    // Bounded wait for the drain: done == pushed AND head == tail.
+    let start = hw::read_tsc();
+    loop {
+        if ap_work_done() >= pushed && ap_work_head() == ap_work_tail() {
+            break;
+        }
+        if hw::read_tsc().wrapping_sub(start) > 20_000_000_000 {
+            let mut d1 = [0u8; 20];
+            let mut d2 = [0u8; 20];
+            line(
+                out,
+                &[
+                    "[SMP] AP work drain timeout — done=",
+                    strutil::dec(ap_work_done(), &mut d1),
+                    " pushed=",
+                    strutil::dec(pushed, &mut d2),
+                    " (the AP is not working; FAIL)",
+                ],
+            );
+            return;
+        }
+        hw::pause_once();
+    }
+    // The three-way proof readback.
+    let mut z1 = [0u8; 20];
+    let mut z2 = [0u8; 20];
+    let got_checksum = ap_work_checksum();
+    // (b) the frames are actually zero now — read a sample lane of
+    // each frame back through the direct map.
+    let mut frames_zero = true;
+    for i in 3u64..7 {
+        let va = crate::mm::direct_map::pa_to_va(ap_frames_base + i * 4096);
+        // SAFETY: the same validated frames, read-only.
+        let q = unsafe { ((va + 0 * 8) as *const u64).read_volatile() };
+        let q_mid = unsafe { ((va + 256 * 8) as *const u64).read_volatile() };
+        if q != 0 || q_mid != 0 {
+            frames_zero = false;
+        }
+    }
+    line(
+        out,
+        &[
+            "[SMP] AP work proof: items=",
+            strutil::dec(pushed, &mut z1),
+            " done=",
+            strutil::dec(ap_work_done(), &mut z2),
+            " frames_zeroed=",
+            if frames_zero { "yes" } else { "NO" },
+        ],
+    );
+    if !frames_zero {
+        line(out, &["[SMP] VERIFY FAIL: the AP did not scrub the frames"]);
+        return;
+    }
+    // (c) the checksum: the AP folded the same pattern THIS CPU
+    // folded — the work ran on the other silicon.
+    let mut c1 = [0u8; 18];
+    let mut c2 = [0u8; 18];
+    line(
+        out,
+        &[
+            "[SMP] AP checksum 0x",
+            strutil::hex(got_checksum, &mut c1),
+            " expected 0x",
+            strutil::hex(expect_fold, &mut c2),
+        ],
+    );
+    if got_checksum != expect_fold {
+        line(
+            out,
+            &["[SMP] VERIFY FAIL: the AP's checksum disagrees — the work did not run (or ran wrong) on the AP"],
+        );
+        return;
+    }
+    line(
+        out,
+        &["[SMP] CPU 1 (the AP) executed real kernel work: 4 frames scrubbed on the OTHER CPU, checksums agree — SMP beyond AP-up (R2/ADR-0056)"],
     );
 }
 

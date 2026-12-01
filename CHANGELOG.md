@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased] — the R2 slice: SMP beyond AP-up — the second CPU does real work
+
+- The AP work queue (R2-1/R2-2): a bounded SPSC ring of work items,
+  index-published with AtomicU64 head/tail — the BSP the sole
+  producer (release), the AP the sole consumer (acquire); no lock,
+  no shared mutable kernel state. The AP keeps IF=0 forever this
+  slice: IST6 is ONE static interrupt stack shared by every gate
+  (found by study, not by crash — per-CPU IST6 is the named
+  prerequisite for ANY AP interrupt).
+- The work (R2-3): KIND_SCRUB — the AP scrubs freed pool frames
+  (512 qwords of zeros through its own PML4's direct map) and folds
+  the pre-scrub content into a running checksum. Frame scrubbing
+  is the pool's own real discipline, previously done inline on the
+  BSP.
+- The proof, three-way: items=4 done=4, the frames read back ZERO,
+  and the AP's checksum == the BSP's own fold of the same bytes —
+  the fold ran on the OTHER silicon. The lane greps all three.
+- Found live: the first draft targeted frames 0..6 — 0..2 are the
+  AP's OWN live trampoline tables (scrubbing the PML4 the AP
+  stands on kills it); caught by review, targets are 3..7. And the
+  lane budget: two live CPUs under TCG slowed the proof walk past
+  the 60 s default (died mid-E1) — the lane now carries 600 s,
+  with the override in the canonical per-lane block (a case-arm
+  assignment is stomped by the later global default).
+- --verify-smp: BOOT VERIFY: PASS (66 s, all greps incl. the two
+  new proof lines). --verify: PASS (54 s). Workspace 1020/0. fmt
+  clean.
+
 ## [Unreleased] — the R1 slice: the product runtime — a boot that stays alive
 
 - The boot fork (R1-1): a PRODUCT image

@@ -584,7 +584,11 @@ case "${1:-}" in
                   -drive id=sd0,if=none,format=raw,file=target/sdisk0.img
                   -device ahci,id=ahci0
                   -device ide-hd,drive=sd0,bus=ahci0.0)
-    EXTRA_GREPS=("[SMP] AP 1 up at CPL 0")
+    EXTRA_GREPS=(
+      "[SMP] AP 1 up at CPL 0"
+      "[SMP] AP work proof: items=4 done=4 frames_zeroed=yes"
+      "[SMP] CPU 1 (the AP) executed real kernel work: 4 frames scrubbed on the OTHER CPU, checksums agree — SMP beyond AP-up (R2/ADR-0056)"
+    )
     ;;
   --verify-gpu)
     # P3-3 (ADR-0041): the dedicated GPU lane — a lean q35 with the
@@ -909,6 +913,16 @@ if [ "$MODE" = "verify" ]; then
   # The IR lane waits out the same keyboard poll budget (no QMP key is
   # injected there — the IOAPIC proof belongs to the base lane).
   if [ "${1:-}" = "--verify-q35-ir" ]; then
+    QEMU_TIMEOUT=600
+  fi
+  # R2 (ADR-0056): the smp lane's own budget. The AP now runs REAL
+  # work (the scrub loop), so TCG shares emulation between two live
+  # CPUs and the whole proof walk got visibly slower than the
+  # AP-up-only round (the baseline squeaked through at 61 s; with
+  # work on the AP it hit the 60 s default mid-E1). Same treatment
+  # as q35/ir/persist before it: a budget that fits the lane's real
+  # cost.
+  if [ "${1:-}" = "--verify-smp" ]; then
     QEMU_TIMEOUT=600
   fi
   # The GPU lane: the whole kmain (the syscall audit) before the driver

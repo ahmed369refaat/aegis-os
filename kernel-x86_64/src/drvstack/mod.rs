@@ -235,6 +235,7 @@ pub fn driver_stack_step<const N: usize>(
                             ap_frames[1],
                             ap_frames[2],
                             top,
+                            ap_frames[0],
                         );
                     } else {
                         line(out, &["[SMP] AP frames unavailable — bring-up skipped"]);
