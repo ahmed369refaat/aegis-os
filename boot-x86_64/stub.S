@@ -31,7 +31,16 @@
  */
 
 .set MB_MAGIC,      0x1BADB002
-.set MB_FLAGS,      0x7             /* page-align modules | want memory info | want cmdline (R1: the product token) */
+.set MB_FLAGS,      0x3             /* page-align modules | want memory info. The R1 draft set 0x7
+                                     * (want cmdline) — but the carrier was found DEAD (the comment
+                                     * below: QEMU never writes the -append string into guest RAM)
+                                     * AND bit 2 in the ORIGINAL multiboot-1 spec is 'want video
+                                     * mode info', which makes GRUB attempt a graphical VGA mode
+                                     * at load: under -display none it dies with 'unsupported
+                                     * graphical mode type' BEFORE the kernel ever loads — the
+                                     * --verify-iso lane's red since R1, found live by R6-D's
+                                     * ISO pass. The boot mode travels the defsym constant
+                                     * (product_mode) — bit 2 stays CLEAR. */
 .set MB_CHECKSUM,   -(MB_MAGIC + MB_FLAGS)
 
 .section .mbheader, "a"

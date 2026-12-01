@@ -1,6 +1,46 @@
 # Changelog
 
-## [Unreleased] — the R5 slice: the aarch64 virtio workload — claim LIVE, queue bring-up honestly BLOCKED
+## [Unreleased] — R6: the launch round (ADR-0060/0061/0062/0063)
+
+- **R6-A (ADR-0060):** the boot story for v1: BIOS/ISO ONLY —
+  both live lanes (the ELF32 multiboot stub + the GRUB eltorito
+  ISO) enter the kernel in the same machine state, so the UEFI
+  stub is a deliberate v2 deferral, not an omission. The
+  kernel-side entry contract is frozen open for it.
+- **R6-B (ADR-0061):** the v1 ABI FREEZE — numbers and shapes at
+  the R6-B commit; additions inside v1 the only allowed change; a
+  removal or renumber is a major bump to v2 by definition. The
+  freeze precedes the SDK's first user.
+- **R6-C (ADR-0062):** the vendor SDK (`sdk/`): the three frozen
+  surfaces — the profile catalog (DomainSpec), the E4-1
+  supervisor-table wire (settle + encode), the .akp manifest
+  (AMFT bytes). no_std, zero deps, typed refusals only
+  (`scripts/check-sdk-hygiene.sh`: no unsafe, no panic-class
+  calls, zero deps — PASS). The twin (`pkg/tests/sdk_twin.rs`):
+  the REAL parser reads the SDK's manifest bytes back field-exact,
+  the kernel's `ServiceTable::decode` reads the SDK's service
+  bytes back as the same table.
+- **R6-D:** the launch ledger (`docs/LAUNCH-LEDGER.md`) — every
+  DONE line carries its proof (lane or host test), the two BLOCKED
+  lines carry their reasons and next steps (ADR-0059/0057), the
+  OPEN menu is the honest future.
+- **The `--verify-iso` lane is GREEN again** (found-live, fixed,
+  ADR-0060): R1's `MB_FLAGS 0x3 -> 0x7` set the ORIGINAL
+  multiboot-1 *video-mode-info* bit — GRUB tries a graphical VGA
+  mode at the multiboot load and dies (`unsupported graphical
+  mode type`) under `-display none`, never loading the kernel.
+  QEMU's `-kernel` loader ignores the bit (why the main lane
+  stayed green), so the bug lived ONLY on the real-BIOS path.
+  Cleared back to `0x3` — the cmdline carrier was already dead
+  (R1's own finding; the boot mode rides the `product_mode`
+  defsym). Three lanes verified green after the fix:
+  `--verify-iso` PASS, `--verify` PASS, `--verify-product` PASS.
+- Found-live (recorded in ADR-0062): the pkg suite's
+  `dbtx::audit_detects_tampering` overflows the sandbox's DEFAULT
+  host thread stack on the CLEAN tree — the lane runs it green
+  with `RUST_MIN_STACK=16777216` (49+11+2).
+
+ — the R5 slice: the aarch64 virtio workload — claim LIVE, queue bring-up honestly BLOCKED
 
 - The virtio-mmio transport scan (32 windows, Magic + DeviceID):
   the real virtio-blk-device found at window 31 (qtree-pinned,

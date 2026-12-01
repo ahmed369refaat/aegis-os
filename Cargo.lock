@@ -20,6 +20,14 @@ dependencies = [
 [[package]]
 name = "aegis-pkg"
 version = "0.1.0"
+dependencies = [
+ "aegis-os",
+ "aegis-sdk",
+]
+
+[[package]]
+name = "aegis-sdk"
+version = "0.1.0"
 
 [[package]]
 name = "aegis-tcpip"

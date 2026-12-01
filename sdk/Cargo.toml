@@ -1,0 +1,15 @@
+[package]
+name = "aegis-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "AegisOS vendor SDK (R6-C/ADR-0062): the three frozen-surface builders a vendor needs — DomainSpec (the profile menu), ServiceSpec/ServiceTable (the E4-1 supervisor wire), and the .akp manifest (AKP wire) — no_std, zero dependencies, safe-by-construction."
+license = "MIT"
+
+# Intentionally empty: core-only, no_std, zero supply-chain surface.
+# A vendor SDK must be buildable BY the vendor with no lock on our
+# tree — the same zero-dependency discipline as the kernel itself.
+[dependencies]
+
+[lib]
+name = "aegis_sdk"
+path = "src/lib.rs"

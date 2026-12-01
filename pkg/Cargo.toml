@@ -31,3 +31,9 @@ path = "src/main.rs"
 name = "pkg-mkrepo"
 path = "src/bin/pkg-mkrepo.rs"
 required-features = ["signer"]
+
+# R6-C (ADR-0062): the SDK twin test (sdk round-trip through the REAL
+# parser) — dev-only, same discipline as the root's pkg lane dep.
+[dev-dependencies]
+aegis-sdk = { path = "../sdk" }
+aegis-os = { path = ".." }
