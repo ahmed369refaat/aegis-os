@@ -1466,8 +1466,14 @@ elif [ "$MODE" = "product" ]; then
   # The markers: the fork ran, PID 1 is up, the loop scheduled.
   grep -qF "[R1] product boot: the product image" "$LOG" \
     || { echo "PRODUCT FAIL: the product fork marker missing (did the product image boot?)"; ok=0; }
-  grep -qF "[R1] product: PID 1 supervisor live, service respawn forever" "$LOG" \
-    || { echo "PRODUCT FAIL: the PID-1 supervisor marker missing"; ok=0; }
+  grep -qF "[R4] product services up: /bin/pkg + /bin/sh under PID 1, forever" "$LOG" \
+    || { echo "PRODUCT FAIL: the services-up marker missing"; ok=0; }
+  # R4: the supervisor is the TABLE shape now — the /bin/sh respawn
+  # cycle marker (mode 3's [SH] up) is NOT expected anymore; instead
+  # the two services' own exec evidence rides the log ([USER] the
+  # image ran / [PKG] lines are proof-lane prints — on the product
+  # lane the SERVICES' own exits are reaped silently). The aliveness
+  # kill below remains THE stay-alive proof.
   # The proof walk must NOT have run: its first marker (the M1
   # sequence's own line) names a fork that never happened.
   if grep -qF "[SMP] AP 1 up at CPL 0" "$LOG"; then

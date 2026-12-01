@@ -6116,17 +6116,56 @@ fn product_runtime<const N: usize>(
     // machine whose entry had never been armed).
     crate::sched::preempt::arm();
 
-    // PID 1, mode 3 (the forever supervisor). The data page: the
-    // mode byte at 0, then the 68-byte marker at 0x700 — the blob's
-    // write(1, 0x403700, 68) reads exactly there.
+    // PID 1, mode 4 (the PRODUCT TABLE supervisor — R4). The data
+    // page: the mode byte at 0, then the ServiceTable wire image
+    // (count, then per service: budget, path_len, 128-B NUL-padded
+    // path, 2x u16 deps — stride 134, the E4-1 wire the host tests
+    // pin), then the services-up marker at 0x760. The table carries
+    // the TWO REAL long-running services:
+    //   /bin/pkg  the package manager (the registry's SERVICE-
+    //             contract citizen — a compiled-in image, so the
+    //             product lane's execve is a REAL /bin/pkg exec with
+    //             no dependency on the proof-walk-only provisioning)
+    //   /bin/sh   the shell (the registry's third citizen, likewise
+    //             compiled-in — R1's service, now table-driven)
+    // with /bin/sh DEPENDING ON /bin/pkg (the DAG discipline —
+    // declared OUT of order, settled by reorder_topological; the
+    // product proves the ordering the E4-1 round proved for the
+    // proof walk, now holding for its own boot). Both citizens are
+    // registry-certain on ANY lane: the disk-sourced /bin/hello
+    // slot only fills after the ext2 mount (a proof-walk step the
+    // product fork skips by design), so the honest product table
+    // names the two images the registry ALWAYS carries. Budgets are
+    // FLOORS in this mode (the blob restarts every service forever —
+    // the R4 product semantics: a service runs until the machine
+    // stops).
     static PRODUCT_MARKER: &[u8] =
-        b"[R1] product: PID 1 supervisor live, service respawn forever\n";
-    let mut data = [0u8; 0x70];
-    data[0] = 3; // mode 3: the product supervisor
-    let m = PRODUCT_MARKER.len().min(0x1000 - 0x700);
+        b"[R4] product services up: /bin/pkg + /bin/sh under PID 1, forever\n";
+    let mut table = aegis_os::proc::ServiceTable::new();
+    {
+        use aegis_os::proc::ServiceSpec;
+        // sh first at index 0, naming a FORWARD dep on pkg
+        // (index 1) — declared out of order; the settle below
+        // rewrites the walk order to pkg-then-sh.
+        table
+            .push(
+                ServiceSpec::new("/bin/sh", 1)
+                    .expect("valid spec")
+                    .with_deps(&[1])
+                    .expect("dep in range"),
+            )
+            .expect("table push");
+        table
+            .push(ServiceSpec::new("/bin/pkg", 1).expect("valid spec"))
+            .expect("table push");
+    }
+    let table = table.reorder_topological().expect("the DAG settles");
+    const PER: usize = 2 + aegis_os::proc::SERVICE_PATH_MAX + 2 * aegis_os::proc::MAX_DEPS;
     let mut big = [0u8; 0x1000];
-    big[..data.len()].copy_from_slice(&data);
-    big[0x700..0x700 + m].copy_from_slice(&PRODUCT_MARKER[..m]);
+    big[0] = 4; // mode 4: the product TABLE supervisor
+    let n = table.encode(&mut big[1..]).expect("the table encodes") + 1;
+    let m = PRODUCT_MARKER.len().min(0x1000 - 0x760);
+    big[0x760..0x760 + m].copy_from_slice(&PRODUCT_MARKER[..m]);
     let sp = match mm::user::spawn_user_blob(
         k,
         pool,
@@ -6139,7 +6178,7 @@ fn product_runtime<const N: usize>(
         Err(_) => {
             line(
                 &mut out,
-                &["[R1] product: ERROR: PID 1 spawn failed; halting"],
+                &["[R4] product: ERROR: PID 1 spawn failed; halting"],
             );
             hw::halt_forever();
         }
@@ -6178,7 +6217,7 @@ fn product_runtime<const N: usize>(
                 line(
                     &mut out,
                     &[
-                        "[R1] product: FATAL: PID 1 exited code=",
+                        "[R4] product: FATAL: PID 1 exited code=",
                         strutil::dec(code, &mut b),
                         " — the supervisor never exits on its own; halting",
                     ],

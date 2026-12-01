@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased] — the R4 slice: the product services — a declarative table under PID 1, forever
+
+- Mode 4 of the ring3-init blob: the PRODUCT TABLE supervisor. The
+  kernel builds a ServiceTable (/bin/pkg + /bin/sh, the sh naming a
+  forward dep on pkg, settled by reorder_topological) and encodes it
+  on PID 1's data page; the blob cycles it forever — fork, execve,
+  blocking wait4 reap, the 50 ms E3-1b backoff, fork again; budgets
+  are FLOORS; a crashed service restarts; orphans ride the same
+  wait4(-1); the cycle marker prints once (a data-page counter).
+- The honest table: both citizens are registry-certain (compiled-in
+  images) — the first draft's /bin/hello only fills its disk slot
+  after the ext2 mount, a proof-walk step the product fork skips.
+- Found live (fixed in-round): SYSRET loads RFLAGS into R11 — the
+  first draft's r11/r10 record cursor faulted at cr2=0x28c (= rflags
+  0x206 + the 0x86 record stride). The rewrite keeps all loop state
+  in callee-saved registers only (rbx/r12/r13/r14/r15) — they ride
+  every park image.
+- --verify-product: PRODUCT BOOT: PASS (the [R4] marker once, [SH]
+  up/idle cycling — real shell execs, no user faults, alive at the
+  budget kill). --verify PASS (54 s), workspace 1023/0, fmt clean.
+
 ## [Unreleased] — the R3-A/R3-B slice: the driver expansion — e1000e driven, NVIDIA honestly BLOCKED
 
 - R3-A-1 the Intel NIC family beyond e1000: QEMU models e1000e

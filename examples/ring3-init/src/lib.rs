@@ -71,6 +71,8 @@ _ring3_start:
     je 65f                         /* mode 2: the TABLE supervisor (E2-3) */
     cmp eax, 3
     je 75f                         /* mode 3: the PRODUCT supervisor (R1) */
+    cmp eax, 4
+    je 77f                         /* mode 4: the PRODUCT TABLE supervisor (R4) */
     /* mode 0: the original Phase-7 proof, unchanged */
     mov eax, 57                       /* fork() — nr 57: child A */
     syscall
@@ -618,8 +620,175 @@ _ring3_start:
                                           failed */
     syscall
 89: mov eax, 231
-    mov edi, 89                       /* mode 3: a wait4 errno that
-                                          is not ECHILD */
+    mov edi, 89                       /* mode 3: a wait4 errno that is
+                                          not ECHILD */
     syscall
+
+    /* == R4 (the product-runtime round): mode 4 - the PRODUCT
+       TABLE supervisor. Mode 2 walked a ServiceTable ONCE under
+       budgets and exited (the E2-3/E4-1 PROOF shape); mode 3 ran a
+       single hardcoded service forever (R1's product shape). This
+       mode is the two joined: the table's topologically-ordered
+       services (the kernel writes the walk order into the data page
+       at spawn - the DEPENDENCY DAG discipline), each forked from
+       its own /bin path, reaped, RESTARTED, the whole table cycled
+       FOREVER. The budget field is honored as the minimum-verified-
+       runs FLOOR, not a ceiling: a product service runs until the
+       machine stops. The restart backoff (E3-1b's 50 ms pacing)
+       rides between runs; a nonzero wstatus still restarts (a
+       crashed service is the supervisor's JOB). The cycle marker
+       prints once (the first completed cycle), so a live product
+       log stays readable. Orphans ride the same wait4(-1).
+       exit_group NEVER runs on the success path (failure exits
+       90..94 name themselves).
+       REGISTER DISCIPLINE (the round's own lesson, found live):
+       SYSRET loads RFLAGS into R11 on every syscall return - r11 is
+       NOT preserved across syscalls in this kernel (r10 IS restored
+       from the frame on the plain path, but the PARKED resume paths
+       are free to differ). Mode 4 therefore keeps ALL loop state in
+       CALLEE-SAVED registers only - rbx (the record cursor), r12
+       (the run counter), r13 (the budget floor), r14 (the wstatus
+       page), r15 (the services-remaining count) - and re-reads the
+       count/records from the data page at every rewind. The cycle
+       counter lives in the data page at 0x7ff (the marker gate)
+       rather than a register. Data-page layout mirrors mode 2:
+       mode byte at 0, count at +1, the records at +2.. (the E4-1
+       wire, stride 134), the exec marshal area at 0x600, the
+       nanosleep req/rem at 0x700, the marker string at 0x760, the
+       cycle counter byte at 0x7ff. */
+77: /* == the forever TABLE cycle (770: the rewind target) == */
+770: movzx eax, byte ptr [0x00403001]  /* the service count */
+    test eax, eax
+    jz 90f                            /* an empty table is malformed */
+    cmp eax, 8
+    ja 90f                            /* beyond MAX_SERVICES */
+    mov r15d, eax                     /* r15 (callee-saved): services
+                                          remaining this cycle */
+    mov ebx, 0x00403002               /* rbx (callee-saved): record 0 */
+771: /* == one service (rbx at its record) == */
+    xor r12d, r12d                 /* r12: verified runs this cycle */
+    movzx r13d, byte ptr [rbx]        /* r13: the budget FLOOR */
+    /* marshal the path to the exec area (mode 2's exact lesson:
+       SOURCE is the record, DEST is 0x403600) */
+    lea rsi, [rbx + 2]
+    mov rdi, 0x00403600
+    mov rcx, 128
+    rep movsb
+772: /* == one run: fork the service == */
+    mov eax, 57                       /* fork() - nr 57 */
+    syscall
+    test rax, rax
+    js 91f                            /* the fork refused */
+    jz 78f                            /* rax == 0: the exec child */
+    /* the wstatus target: a fresh mmap AFTER the fork (the CoW rule,
+       every run) */
+    mov eax, 9                        /* mmap(0, 4096, RW, 0x22) */
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 0x22
+    syscall
+    cmp rax, 0x1000
+    jl 92f                            /* the wstatus mmap failed */
+    mov r14, rax                      /* r14 (callee-saved): the page */
+773: mov eax, 61                       /* wait4(-1, ws, 0, 0) - the
+                                          BLOCKING reap; orphans arrive
+                                          on the same arm */
+    mov rdi, -1
+    mov rsi, r14
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    cmp rax, -10                      /* ECHILD: drained */
+    je 774f
+    cmp rax, 3
+    jl 93f                            /* an errno that is not ECHILD */
+    jmp 773b                          /* reap until ECHILD */
+774: cmp dword ptr [r14], 0           /* the run's wstatus */
+    jne 775f                         /* nonzero: the service crashed -
+                                          restart it (never fatal) */
+    inc r12d                          /* one more VERIFIED run */
+    cmp r12d, r13d
+    jl 776f                           /* the budget FLOOR is not met yet */
+775: /* the floor is met (or the run crashed): pace, then ADVANCE -
+       the table's OTHER services get their turns; the cycle wraps
+       back here through 770 (a product service runs until the
+       machine stops - the WRAPPER is the restart policy) */
+    mov qword ptr [0x00403700], 0     /* tv_sec = 0 */
+    mov rax, 50000000
+    mov qword ptr [0x00403708], rax   /* tv_nsec = 50 ms (E3-1b) */
+    mov eax, 35                       /* nanosleep(&req, &rem) */
+    mov rdi, 0x00403700
+    mov rsi, 0x00403710
+    syscall
+    jmp 777f                          /* the SERVICE-ADVANCE arm */
+776: /* the floor is not met: pace, then the next run */
+    mov qword ptr [0x00403700], 0
+    mov rax, 50000000
+    mov qword ptr [0x00403708], rax
+    mov eax, 35
+    mov rdi, 0x00403700
+    mov rsi, 0x00403710
+    syscall
+    jmp 772b
+
+    /* == the SERVICE-ADVANCE arm: rbx sits at the record just
+       completed (callee-saved: it survived every syscall above) == */
+777: add ebx, 134                     /* the next record (the E4-1
+                                          wire: budget 1 + path_len 1
+                                          + path 128 + deps 4) */
+    dec r15d                          /* one fewer service left this
+                                          cycle */
+    jz 778f                          /* the table's END: the cycle
+                                          completed */
+    jmp 771b                          /* the next service in the
+                                          walk order */
+778: /* == one TABLE cycle complete: the marker fires once (the
+          data-page counter at 0x7ff gates: print only the FIRST) == */
+    inc byte ptr [0x004037ff]
+    cmp byte ptr [0x004037ff], 1
+    jne 779f
+    mov eax, 1                        /* write(1, marker, 69) - the
+                                          services-up marker, from the
+                                          data page the kernel filled
+                                          at spawn (every blob
+                                          message's contract) */
+    mov edi, 1
+    mov rsi, 0x00403760
+    mov edx, 66
+    syscall
+779: jmp 770b                         /* the FOREVER table cycle:
+                                          rewind to the table head
+                                          and run every service again */
+78: /* the exec child: argv[0] at the marshalled path (data+0x600) */
+    mov qword ptr [0x00403680], 0x00403600 /* argv[0] -> the path */
+    mov qword ptr [0x00403688], 0          /* argv[1] = NULL */
+    mov eax, 59                       /* execve(path, argv, NULL) */
+    mov rdi, 0x00403600
+    mov rsi, 0x00403680
+    xor edx, edx
+    syscall                           /* never returns on success */
+    /* execve refused - die NAMING the errno: 50 + |errno|; the
+       parent sees the wstatus and restarts the service */
+    mov rdi, 50
+    sub rdi, rax
+    mov eax, 231
+    syscall
+
+    /* -- mode 4's own failure exits (90..93), defined AFTER the mode-4
+       body so its forward refs (90f..93f) resolve -- */
+90: mov eax, 231
+    mov edi, 90                       /* mode 4: the table is malformed */
+    syscall
+91: mov eax, 231
+    mov edi, 91                       /* mode 4: a service fork refused */
+    syscall
+92: mov eax, 231
+    mov edi, 92                       /* mode 4: a wstatus mmap failed */
+    syscall
+93: mov eax, 231
+    mov edi, 93                       /* mode 4: a wait4 errno != ECHILD */
+    syscall
+
 "#,
 );
