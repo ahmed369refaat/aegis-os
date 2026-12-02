@@ -1127,7 +1127,7 @@ if [ "$MODE" = "verify" ]; then
   grep -qF "[KASLR] first frame 0x" "$LOG" || { echo "VERIFY FAIL: KASLR first-frame marker missing"; ok=0; }
   grep -qF " canary 0x" "$LOG" || { echo "VERIFY FAIL: KASLR canary marker missing"; ok=0; }
   grep -qF " ok through the direct map" "$LOG" || { echo "VERIFY FAIL: KASLR canary did not verify"; ok=0; }
-  grep -qF "[MEM ] frame pool claimed: 4096 frames, slid base, scrubbed" "$LOG" || { echo "VERIFY FAIL: slid-pool claim marker missing"; ok=0; }
+  grep -qF "[MEM ] frame pool claimed: 8192 frames (32 MiB, ADR-0069 headroom), slid base, scrubbed" "$LOG" || { echo "VERIFY FAIL: slid-pool claim marker missing"; ok=0; }
   grep -q "Hello from AegisOS domain 1" "$LOG" || { echo "VERIFY FAIL: hello-domain marker missing"; ok=0; }
   grep -q "leaked-frames=0" "$LOG" || { echo "VERIFY FAIL: zero-leak assertion missing"; ok=0; }
   grep -q "scrub-verified=yes" "$LOG" || { echo "VERIFY FAIL: scrub verification missing"; ok=0; }
