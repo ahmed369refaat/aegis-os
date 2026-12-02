@@ -675,7 +675,28 @@ _ring3_start:
     mov rcx, 128
     rep movsb
 772: /* == one run: fork the service == */
-    mov eax, 57                       /* fork() - nr 57 */
+    /* R8 (boot latency): the LAST service of the FIRST cycle prints
+       the services-up marker the moment it is FORKED — "up" means the
+       spawn path completed, not "one full cycle later" (the old spot
+       sat behind two 50 ms pacing sleeps + the shell's idle budget:
+       a 1.7 s marker for services that were live at 0.08 s). The
+       0x7ff counter gates it to once per boot exactly like the old
+       778 block did. Cycles >= 2 and any restart keep the old 778
+       behavior (that path never fires again: the counter is at 2+). */
+    cmp r15d, 1
+    jne 578f
+    cmp byte ptr [0x004037ff], 0
+    jne 578f
+    mov eax, 1                        /* write(1, marker, 66) — the
+                                          services-up marker, from the
+                                          data page the kernel filled
+                                          at spawn (every blob
+                                          message's contract) */
+    mov edi, 1
+    mov rsi, 0x00403760
+    mov edx, 66
+    syscall
+578: mov eax, 57                       /* fork() - nr 57 */
     syscall
     test rax, rax
     js 91f                            /* the fork refused */
@@ -743,20 +764,11 @@ _ring3_start:
                                           completed */
     jmp 771b                          /* the next service in the
                                           walk order */
-778: /* == one TABLE cycle complete: the marker fires once (the
-          data-page counter at 0x7ff gates: print only the FIRST) == */
+778: /* == one TABLE cycle complete: the marker block is retired —
+          R8 moved the services-up print to the fork of the LAST
+          service (label 772; see its comment). The counter gate
+          lives there now; this block only counts the cycle. == */
     inc byte ptr [0x004037ff]
-    cmp byte ptr [0x004037ff], 1
-    jne 779f
-    mov eax, 1                        /* write(1, marker, 69) - the
-                                          services-up marker, from the
-                                          data page the kernel filled
-                                          at spawn (every blob
-                                          message's contract) */
-    mov edi, 1
-    mov rsi, 0x00403760
-    mov edx, 66
-    syscall
 779: jmp 770b                         /* the FOREVER table cycle:
                                           rewind to the table head
                                           and run every service again */
