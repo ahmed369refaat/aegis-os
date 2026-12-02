@@ -37,8 +37,16 @@ impl Rng {
 /// `include_bytes!`s and serves to `sys_exec`.
 const SH: &[u8] = include_bytes!("../kernel-x86_64/blob/ring3-sh.bin");
 const TARGET: &[u8] = include_bytes!("../kernel-x86_64/blob/ring3-exec-target.bin");
-/// The biggest image (16_736) plus splice headroom.
-const BUF: usize = 20_000;
+/// The biggest image plus splice headroom — DERIVED from the real
+/// blobs, not a hand-set number (R11: the R10 shell grew to 29_096
+/// bytes and the hand-set 20_000 made the harness itself slice-panic
+/// — a harness bug, not a kernel one; the images grow with every
+/// round now).
+const BUF: usize = if SH.len() > TARGET.len() {
+    SH.len() + 4096
+} else {
+    TARGET.len() + 4096
+};
 
 const MUTATIONS: usize = 300_000;
 
