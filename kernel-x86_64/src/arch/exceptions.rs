@@ -869,6 +869,22 @@ fn try_cow_recovery(f: &ExceptionFrame) -> bool {
         })
         .is_some_and(|r| r.flags.0 & MemFlags::WRITE.0 != 0);
     let refs = crate::sched::context::shares_mut().refs(pa);
+    // R11 debug (temporary): the decision inputs at THIS fault — the
+    // r11a/r11b differential (stack 2048K vs 1024K, same pool) failed
+    // at the same #PF with different outcomes; name the inputs.
+    {
+        let mut b1 = [0u8; 20];
+        crate::serial::write_str("[COW ] r11 inputs: refs=");
+        crate::serial::write_str(match refs {
+            Some(r) => strutil::dec(u64::from(r), &mut b1),
+            None => "None",
+        });
+        crate::serial::write_str(" writable=");
+        crate::serial::write_str(strutil::dec(u64::from(leaf & PTE_W != 0), &mut b1));
+        crate::serial::write_str(" rip=");
+        crate::serial::write_str(strutil::hex(f.rip, &mut [0u8; 18]));
+        crate::serial::write_str("\n");
+    }
     match cow_decision(
         leaf & PTE_P != 0,
         leaf & PTE_W != 0,

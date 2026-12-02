@@ -349,7 +349,7 @@ pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
     }
     line(
         &mut out,
-        &["[MEM ] frame pool claimed: 4096 frames, slid base, scrubbed"],
+        &["[MEM ] frame pool claimed: 8192 frames (32 MiB, ADR-0069 headroom), slid base, scrubbed"],
     );
     // P2-5's live proof: the first frame of the slid region — the
     // address that was the constant 0x1000000 every boot before —
@@ -4976,6 +4976,25 @@ pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
         }
     }
 
+
+    // R11 (ADR-0071): the vendor layer's /etc mounts on EVERY lane —
+    // the distro-construction protocol is the machine's identity, not
+    // the product lane's privilege. The verify lane's shell session
+    // cats /etc/os-release (the last command of the 34-command
+    // script); without this mount the cat answers ENOENT and the
+    // session dies at its own finale (found live: exit 197 = 100+97).
+    if let Some(bytes) = crate::drvstack::ext2::os_release_bytes() {
+        let _ = k.install_vendor_file("/etc/os-release", bytes);
+        let mut b = [0u8; 20];
+        line(
+            &mut out,
+            &[
+                "[ETC ] /etc/os-release: ",
+                strutil::dec(bytes.len() as u64, &mut b),
+                " vendor bytes mounted for the shell session — the distro layer on every lane",
+            ],
+        );
+    }
     // ── Phase 7, slice 1 (M3): PID 1 — the init pattern. A dedicated
     //    blob speaks Linux v1 from the REAL init pid: fork A; A forks
     //    the orphan B and exit_group(7)s; B exit_group(33)s. The

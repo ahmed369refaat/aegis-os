@@ -65,7 +65,14 @@ pub struct RegistryEntry {
 /// K22: the third is the package manager, under its own contract.
 pub const REGISTRY: &[RegistryEntry] = &[
     entry("/bin/exec-target", EXEC_TARGET_ELF),
-    entry("/bin/sh", EXEC_SH_ELF),
+    // R11 (ADR-0071): /bin/sh rides the SHELL contract — the full
+    // 34-command image (text 0x4054b8 + the guard-gapped data at
+    // 0x407000) cannot fit CANONICAL's 3-page cage, and the lib's
+    // guard-gap policy requires a page between the text and data
+    // segments. The shell's own home: the 128-page cage with a
+    // 16-page stack (the shell's own discipline — one page of line
+    // buffers, SERVICE-taught headroom), see user_layout::SHELL.
+    shell_entry("/bin/sh", EXEC_SH_ELF),
     service_entry("/bin/pkg", EXEC_PKG_ELF),
 ];
 
@@ -83,6 +90,15 @@ const fn service_entry(path: &'static str, image: &'static [u8]) -> RegistryEntr
         path,
         image,
         layout: &crate::mm::user_layout::SERVICE,
+    }
+}
+
+/// R11 (ADR-0071): an image linked for the SHELL contract — `/bin/sh`.
+const fn shell_entry(path: &'static str, image: &'static [u8]) -> RegistryEntry {
+    RegistryEntry {
+        path,
+        image,
+        layout: &crate::mm::user_layout::SHELL,
     }
 }
 

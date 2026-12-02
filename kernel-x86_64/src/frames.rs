@@ -23,7 +23,17 @@ pub const POOL_BASE: u64 = 16 * 1024 * 1024;
 pub const POOL_LEN: u64 = FRAME_SIZE * FRAME_COUNT as u64;
 /// The boot pool (PR-1.3): 4096 frames = 16 MiB, i.e. physical
 /// 16..32 MiB of direct-mapped RAM.
-pub const KERNEL_POOL_FRAMES: usize = 4096;
+// R10→R11 (ADR-0069/0070): 4096 -> 8192. The live-found root cause
+// of the R10 shell-lane halt: the E1-2 fork's CoW Copy fault (refs=2,
+// demoted leaf, the init argv store at 0x403000) hit a FULL pool —
+// the images grew (shell cage 3→6 pages, vendor fixtures) and the
+// 4096-frame pool left no headroom at the window; the Copy's OOM arm
+// killed init (now loudly: the [COW ] OOM marker). 8192 frames
+// (32 MiB) restores the headroom in the same 128 MiB machine — and
+// with the 2 MiB stack (ADR-0070) the grown image still fits the
+// stub's two 2 MiB leaves, so the R10 blocker (the image crossing)
+// is gone too.
+pub const KERNEL_POOL_FRAMES: usize = 8192;
 pub const KERNEL_POOL_LEN: u64 = FRAME_SIZE * KERNEL_POOL_FRAMES as u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

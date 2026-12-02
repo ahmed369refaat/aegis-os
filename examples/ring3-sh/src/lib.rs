@@ -1028,7 +1028,13 @@ fn cmd_bool(which: bool) -> bool {
     } else {
         b"[SH] false\n"
     });
-    which
+    // R11: BOTH are command SUCCESSES — the word's job is the
+    // status itself, not a failed session (a real shell's false
+    // exits 0 *as a command*; the shell's own exit is 0 and the
+    // next prompt follows). Found live: returning `which` made the
+    // shell treat false as a failed command and exit(97), killing
+    // the session mid-script at exactly this line.
+    true
 }
 
 /// version: the shell's own build identity.

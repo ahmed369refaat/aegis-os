@@ -116,6 +116,25 @@ pub const CANONICAL: ExecLayout = ExecLayout {
     trampoline_base: TRAMPOLINE_BASE,
 };
 
+/// R11 (ADR-0071): the shell's contract — `/bin/sh`'s own home. The
+/// cage is SERVICE's 128 pages ([0x400000, 0x480000)): the full
+/// 34-command image (text 0x4054b8, the guard-gapped data at
+/// 0x407000) needs 8 pages plus the growth room a service gets; the
+/// stack is 16 pages (64 KiB) two MiB above the cage's end at
+/// 0x60_0000 — the shell's own stack discipline is one page of
+/// line buffers (the R9 shell ran CANONICAL's single page); 16
+/// pages is the same headroom discipline SERVICE taught, sized for
+/// a shell, not a package manager's 7.26 MiB of buffers. The
+/// trampoline rides the SERVICE base: the exec trampoline pages are
+/// kernel-provisioned either way.
+pub const SHELL: ExecLayout = ExecLayout {
+    code_base: CODE_BASE,
+    cage_end: 0x0048_0000,
+    stack_base: 0x0060_0000,
+    stack_pages: 16,
+    trampoline_base: 0x00E0_4000,
+};
+
 /// K22: the service contract — the package manager's. The cage is
 /// 128 pages (512 KiB) for a linked `no_alloc` image (the linked
 /// `.text` + `.rodata` + `.data` is ~134 KiB, ~31 pages; the cage

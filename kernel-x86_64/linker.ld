@@ -78,7 +78,16 @@ SECTIONS
          * keeps the Round-J discipline: deepest measured chain ~40 KiB,
          * >= 250 KiB of slack. Image + bss + stack still fit the two
          * 2 MiB leaves (PA 2..6 MiB); the ASSERT below fails the link loudly if not. */
-        . += 1024K;
+        /* R11 (ADR-0070): 1024K -> 2048K. The live-found proof: the
+         * storm's dispatch nesting (8209 preempt switches, each cycle
+         * returning through the kernel stack) plus the driver-stack
+         * chain — measured across five R10 boots — bottoms out INSIDE
+         * the guard page (err=2 = a write to the absent page; cr2 at
+         * guard+0x58/+0x1058 = the prologue's own pushes). The image
+         * + bss + 2 MiB stack still fit the two 2 MiB leaves
+         * (PA 2..6 MiB); the ASSERT below fails the link loudly if
+         * that ever stops being true. */
+        . += 2048K;
         stack_top = .;
         . = ALIGN(4096);
         __bss_end = .;

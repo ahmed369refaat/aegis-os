@@ -27,6 +27,7 @@ version
 help
 mv /pub/shdir/copy.txt /pub/shdir/moved.txt
 rm /pub/shdir/fresh.txt
+rm /pub/shdir/moved.txt
 rmdir /pub/shdir
 ls /pub
 cd /

@@ -279,6 +279,13 @@ mod exec {
     pub fn syscall_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64) -> u64 {
         SYSCALLS_SERVED.store(true, Ordering::SeqCst);
         let run = context::current();
+        // R11 (ADR-0071): the RAW wire nr — the STAT arm needs it: the
+        // internal ABI (34: path, out) and the Linux ABI (262
+        // newfstatat: dirfd, path, buf, flags) both land on SYS_STAT
+        // after translation, and the argument ORDER differs between
+        // them (the pkg image calls the internal ABI raw; the shell
+        // calls newfstatat's).
+        let raw_nr = nr;
         // ADR-0003 (v1): the per-domain entry ABI picks the table —
         // Linux mode is the whitelist (None = -ENOSYS below), Internal
         // mode keeps the v0.4 hybrid. Either way the translation runs
@@ -390,7 +397,22 @@ mod exec {
             // the destination-parent walks, rename for the journaled
             // commit. (getdents already ran as SYS_LISTDIR; execve
             // marshals argv since Phase 6 S3.)
-            Decision::Allowed if nr8 == SYS_STAT => sys_stat(run, a1, a2),
+            // R11 (ADR-0071): STAT's wire ABI is newfstatat(2)'s —
+            // (dirfd, path, buf, flags): the internal core wants
+            // (path, out). The old arm passed (a1, a2) = (dirfd,
+            // path): the path read walked dirfd (-100 = a wild VA)
+            // and every stat answered EFAULT (found live: the shell's
+            // first stat died with e=14 while the path was perfect).
+            // The raw nr keeps the two ABIs apart: 262 (Linux) reorders
+            // to (a2, a3); the internal 34 (the pkg image's raw call)
+            // stays (a1, a2).
+            Decision::Allowed if nr8 == SYS_STAT => {
+                if raw_nr == 262 {
+                    sys_stat(run, a2, a3)
+                } else {
+                    sys_stat(run, a1, a2)
+                }
+            }
             Decision::Allowed if nr8 == SYS_RENAME => sys_rename(run, a1, a2),
             Decision::Allowed if nr8 == SYS_LISTDIR => sys_listdir(run, a1, a2, a3),
             // E2-1/ADR-0052: getpid — the caller's own pid. The arm
@@ -912,6 +934,7 @@ mod exec {
         use aegis_os::sys::SysRequest;
         const STAT_OUT: u64 = 24;
         if !validate_user_range(run, out_va, STAT_OUT, STAT_OUT) {
+            crate::serial::write_str("[STAT] r11: out_va validate refused (EFAULT)\n");
             if let Some(k) = context::kernel_mut() {
                 let _ = k.report_fault(run.domain);
             }
@@ -923,7 +946,10 @@ mod exec {
         let mut pathbuf = [0u8; sysabi::MAX_PATH];
         let len = match read_user_path(run, k, path_va, &mut pathbuf) {
             Ok(l) => l,
-            Err(e) => return e as u64,
+            Err(e) => {
+                crate::serial::write_str("[STAT] r11: path read refused\n");
+                return e as u64;
+            }
         };
         let Ok(path) = core::str::from_utf8(&pathbuf[..len]) else {
             return (-EINVAL) as u64;
@@ -1669,6 +1695,7 @@ mod exec {
         // was linked for — the stack, the trampoline and the cage come
         // from the entry, never from a constant.
         let Some(resolved) = crate::exec_registry::resolve_image(cpath) else {
+            crate::serial::write_str("[EXEC] r11: resolve ENOENT\n");
             return (-sysabi::ENOENT) as u64;
         };
         let (image, layout) = (resolved.image, resolved.layout);
@@ -1679,6 +1706,7 @@ mod exec {
         // image linked outside its declared contract is a plain
         // refusal (the old image keeps running, its mask untouched).
         if crate::mm::user::exec_cage_check(&plan, layout).is_err() {
+            crate::serial::write_str("[EXEC] r11: cage violation refused\n");
             return (-sysabi::ENOMEM) as u64;
         }
         // 1b. (round N2) The QUOTA pre-check — pure, BEFORE the point
@@ -1700,6 +1728,7 @@ mod exec {
         )
         .is_err()
         {
+            crate::serial::write_str("[EXEC] r11: quota refused (image bigger than the caller's live quota)\n");
             return (-sysabi::ENOMEM) as u64;
         }
         // 2. The point of no return: the declared profile, keyed by
@@ -1741,6 +1770,7 @@ mod exec {
             Err(_) => {
                 // Roll the partial build back (scrubbed on free) and
                 // continue the old image — narrowed, documented.
+                crate::serial::write_str("[EXEC] r11: exec_tables build refused (cage/frame/zero fail = ENOMEM shape)\n");
                 if let Some(pool) = context::pool_mut() {
                     let _ = pool
                         .free_all_owned(&mut k.frames, crate::exec_registry::EXEC_SCRATCH_OWNER);
@@ -1777,6 +1807,7 @@ mod exec {
             let (total, entry_rsp) = build_initial_stack(&args, layout.stack_top(), &mut stack_img);
             debug_assert!(total <= EXEC_STACK_IMG);
             if !validate_user_range(run, entry_rsp, total as u64, EXEC_STACK_IMG as u64) {
+                crate::serial::write_str("[EXEC] r11: entry-stack validate refused (EFAULT shape)\n");
                 // Unreachable by construction (exec_tables maps the
                 // stack; the image is bounded) — but if it ever fires,
                 // the old image below is still ALIVE, so returning is

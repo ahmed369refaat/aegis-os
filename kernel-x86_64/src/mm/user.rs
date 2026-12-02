@@ -364,8 +364,17 @@ pub fn exec_tables<const N: usize>(
     quota_pages: usize,
 ) -> Result<(PageTables, AddressSpace), ExecMapError> {
     exec_cage_check(plan, contract)?;
+    // R11 debug: name the exec_tables refusal variant — the shell
+    // died with a silent ENOMEM and no arm printed; the variant here
+    // is the last unnamed candidate.
     let mut src = PoolSource::new(pool, &mut k.frames, id);
-    let mut tables = PageTables::new(&mut src)?;
+    let mut tables = match PageTables::new(&mut src) {
+        Ok(t) => t,
+        Err(e) => {
+            crate::serial::write_str("[EXEC] r11: exec PageTables::new refused (pool dry)\n");
+            return Err(ExecMapError::Map(e));
+        }
+    };
     tables.install_kernel_entries();
     // Round N2: the image's quota is the CALLER's live quota, not a
     // hard-coded 16 — every program was capped at 16 pages including
@@ -382,18 +391,49 @@ pub fn exec_tables<const N: usize>(
             // already refused W+X and zero-perm shapes.
             aegis_os::memory::MemFlags::READ
         };
-        tables.map_region(&mut space, first, (last - first) as usize, flags, &mut src)?;
+        if let Err(mr) = tables.map_region(&mut space, first, (last - first) as usize, flags, &mut src) {
+            crate::serial::write_str("[EXEC] r11: segment map_region refused: ");
+            match &mr {
+                crate::mm::page_table::MapError::Policy(_) => {
+                    crate::serial::write_str("Policy (the ten-check gate)
+")
+                }
+                crate::mm::page_table::MapError::Pool(_) => {
+                    crate::serial::write_str("Pool (frame alloc refused)
+")
+                }
+                crate::mm::page_table::MapError::KernelHalf(va) => {
+                    crate::serial::write_str("KernelHalf va=");
+                    crate::serial::write_str(crate::strutil::hex(*va, &mut [0u8; 18]));
+                    crate::serial::write_str("
+")
+                }
+                crate::mm::page_table::MapError::NotAligned(va) => {
+                    crate::serial::write_str("NotAligned va=");
+                    crate::serial::write_str(crate::strutil::hex(*va, &mut [0u8; 18]));
+                    crate::serial::write_str("
+")
+                }
+                _ => crate::serial::write_str("other
+"),
+            }
+            return Err(ExecMapError::Map(mr));
+        }
         zero_extent(&tables, first, last);
         let seg_bytes = &image[seg.offset as usize..(seg.offset + seg.filesz) as usize];
         copy_into_frame(&tables, seg.vaddr, seg_bytes);
     }
-    tables.map_region(
+    if let Err(mr) = tables.map_region(
         &mut space,
         contract.stack_base,
         contract.stack_pages * 4096,
         layout::stack_flags(),
         &mut src,
-    )?;
+    ) {
+        crate::serial::write_str("[EXEC] r11: STACK map_region refused (pool dry)
+");
+        return Err(ExecMapError::Map(mr));
+    }
     tables.map_region(
         &mut space,
         contract.trampoline_base,
