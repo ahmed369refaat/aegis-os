@@ -30,7 +30,7 @@ mod gpudom;
 mod hdadom;
 pub(crate) mod irq;
 pub(crate) mod kbd;
-mod legacy;
+pub(crate) mod legacy;
 // K20 (P0-2): the live virtio-net session the ring-3 NET_* arms drive.
 mod e1kdom;
 pub(crate) mod netdata;

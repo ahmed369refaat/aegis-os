@@ -371,10 +371,15 @@ fn run_command(line: &[u8]) -> bool {
     }
 }
 
-/// The idle budget: ~2 s of quiet (40 polls × 50 ms) means no
+/// The idle budget: ~60 s of quiet (1200 polls × 50 ms) means no
 /// console session — exit clean so the lane without stdin stays
-/// green (the shell-lane greps carry the command proofs).
-const IDLE_POLLS: u32 = 40;
+/// green (the shell-lane greps carry the command proofs). Raised
+/// from 40 polls (~2 s) in R8: an interactive user starting a GUI
+/// window takes seconds to reach for the keyboard; a shell that
+/// quits before the first keystroke lands is not interactive. The
+/// headless lanes are unaffected (a 60 s wait just delays the idle
+/// exit line they already tolerate).
+const IDLE_POLLS: u32 = 1200;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -389,6 +394,11 @@ pub extern "C" fn _start() -> ! {
             idle = 0;
             let ch = b[0];
             if ch == b'\n' {
+                // Echo the Enter too: a live terminal shows the
+                // command line ending, not letters suspended in
+                // mid-air after the prompt. (Backwards-compatible:
+                // no lane grep pins the echo bytes.)
+                write_out(b"\n");
                 let ok = run_command(&line[..n]);
                 if !ok {
                     exit(97);
@@ -397,6 +407,7 @@ pub extern "C" fn _start() -> ! {
             } else if ch == b'\r' {
                 // ignore CR (CRLF scripts)
             } else if n < line.len() {
+                write_out(&[ch]); // echo: the GUI plane shows the session as typed
                 line[n] = ch;
                 n += 1;
             }

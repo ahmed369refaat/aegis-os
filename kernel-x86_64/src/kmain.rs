@@ -6160,6 +6160,12 @@ fn product_runtime<const N: usize>(
             .expect("table push");
     }
     let table = table.reorder_topological().expect("the DAG settles");
+    // R8 (the product GUI): arm the text console BEFORE PID 1 spawns,
+    // so every line of the session (the supervisor's own marker, the
+    // shell's echo, the answers) mirrors to the window from the very
+    // first byte. A no-VGA machine declines quietly — the serial
+    // stays the product's console.
+    crate::drvstack::legacy::product_console_arm(&mut out);
     const PER: usize = 2 + aegis_os::proc::SERVICE_PATH_MAX + 2 * aegis_os::proc::MAX_DEPS;
     let mut big = [0u8; 0x1000];
     big[0] = 4; // mode 4: the product TABLE supervisor
