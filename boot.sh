@@ -1025,16 +1025,37 @@ if [ "$MODE" = "verify" ]; then
     NET_ECHO_PID=$!
     sleep 0.3
   fi
+  # R9 (the session-integrity fix): a session FILE dumped into QEMU's
+  # stdin at once overruns the guest's 16-byte 16550 RX FIFO between
+  # two kernel reads — bytes drop and the shell sees torn commands
+  # (found live twice: 'cho' for 'echo', 'aegis-sh' mid-line; the
+  # HEAD blob reproduces it in this sandbox, exit=197 = the shell's 97
+  # on a torn 'unknown command'). The 16550 has no flow control to
+  # host stdio, so the FIX is the human discipline in TWO parts:
+  # (1) GATE — nothing is typed until the shell banner ([SH] up)
+  #     appears in the lane's serial log: bytes typed during the boot
+  #     walk are consumed by early readers and torn commands reach
+  #     the shell (found live here; the manual ~25 s-delayed feed runs
+  #     clean, the t=0 feed dies 197);
+  # (2) PACE — one character every ~120 ms, one line in flight at a
+  #     time, far under the FIFO depth (scripts/type_session.py's
+  #     discipline for the GUI lane, now shared by the headless lane).
+  # Lanes without a session file keep /dev/null (nothing to feed).
+  if [ "$STDIN_FILE" = /dev/null ]; then
+    FEED_CMD='exec cat /dev/null'
+  else
+    FEED_CMD="exec python3 scripts/type_paced.py '$STDIN_FILE' '$LOG'"
+  fi
   QEMU_RC=0
   if [ "${1:-}" = "--verify-q35" ]; then
     TRACE_LOG=$(mktemp)
     set +e
     timeout "$QEMU_TIMEOUT" qemu-system-x86_64 "${QEMU_ARGS[@]}" \
-      -trace enable=vtd_* 2>"$TRACE_LOG" < "$STDIN_FILE" | tee "$LOG"
+      -trace enable=vtd_* 2>"$TRACE_LOG" < <(eval "$FEED_CMD") | tee "$LOG"
     QEMU_RC=$?
   else
     set +e
-    timeout "$QEMU_TIMEOUT" qemu-system-x86_64 "${QEMU_ARGS[@]}" < "$STDIN_FILE" | tee "$LOG"
+    timeout "$QEMU_TIMEOUT" qemu-system-x86_64 "${QEMU_ARGS[@]}" < <(eval "$FEED_CMD") | tee "$LOG"
     QEMU_RC=$?
   fi
   set -e

@@ -363,6 +363,16 @@ fn run_command(line: &[u8]) -> bool {
     } else if eq(head, b"exit") {
         write_out(b"[SH] x\n");
         exit(0);
+    } else if eq(head, b"shutdown") || eq(head, b"poweroff") {
+        // The operator's power button: the ONLY way this machine stops
+        // on purpose (R9: no idle exit anymore — the shell waits for
+        // input forever, like any real OS console). Prints the goodbye,
+        // then exits the shell cleanly; the kernel's supervisor sees
+        // the console session end and the harness (boot-gui.sh) closes
+        // the window — or the operator can also use the window's own
+        // close box / Ctrl-C, as on any emulator.
+        write_out(b"[SH] powering off - goodbye.\n");
+        exit(0);
     } else {
         write_out(b"[SH] ? ");
         write_out(head);
@@ -371,27 +381,32 @@ fn run_command(line: &[u8]) -> bool {
     }
 }
 
-/// The idle budget: ~60 s of quiet (1200 polls × 50 ms) means no
-/// console session — exit clean so the lane without stdin stays
-/// green (the shell-lane greps carry the command proofs). Raised
-/// from 40 polls (~2 s) in R8: an interactive user starting a GUI
-/// window takes seconds to reach for the keyboard; a shell that
-/// quits before the first keystroke lands is not interactive. The
-/// headless lanes are unaffected (a 60 s wait just delays the idle
-/// exit line they already tolerate).
-const IDLE_POLLS: u32 = 1200;
+/// R9 — the presence rule, the honest middle:
+/// - A console WITH an operator (at least one keystroke ever received)
+///   NEVER idle-exits: the user is typing, or thinking, or away —
+///   like any real OS console, the session waits for the operator
+///   however long they take. Nothing ends it but the operator
+///   (`shutdown`/`exit`, the window's close box, Ctrl-C on the harness).
+/// - A console with NO operator at all (not one byte in 60 s — a
+///   headless lane whose stdin is /dev/null) exits clean: the verify
+///   walk's supervisor phases (E1-2/E2-3) run the shell with no
+///   session and rely on the clean wstatus to print their markers.
+/// The distinction is the FIRST BYTE: once it arrives, the operator
+/// is present and the session is theirs forever.
+const IDLE_POLLS: u32 = 1200; // ~60 s of total silence (1200 x 50 ms)
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     write_out(b"[SH] up\n");
     let mut line = [0u8; 96];
     let mut n = 0usize;
+    let mut operator_present = false;
     let mut idle = 0u32;
     loop {
         let mut b = [0u8; 1];
         let r = sys3(0, 0, b.as_mut_ptr() as u64, 1);
         if r == 1 {
-            idle = 0;
+            operator_present = true;
             let ch = b[0];
             if ch == b'\n' {
                 // Echo the Enter too: a live terminal shows the
@@ -417,11 +432,16 @@ pub extern "C" fn _start() -> ! {
             // A read errno on fd 0 — the alias contract is broken.
             exit(92);
         }
-        // 0 = nothing typed yet: the documented poll signal.
-        idle += 1;
-        if idle >= IDLE_POLLS {
-            write_out(b"[SH] idle\n");
-            exit(0);
+        // 0 = nothing typed yet: the poll signal. An operator who has
+        // typed once is present forever (R9); a console that has
+        // never heard a keystroke stays headless and self-ends after
+        // the idle budget (the verify lanes' supervisor rounds).
+        if !operator_present {
+            idle += 1;
+            if idle >= IDLE_POLLS {
+                write_out(b"[SH] idle\n");
+                exit(0);
+            }
         }
         let ts = [0u64, 50_000_000u64]; // timespec {0s, 50ms}
         let _ = sys3(35, ts.as_ptr() as u64, 0, 0);
