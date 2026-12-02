@@ -24,11 +24,12 @@ use crate::signal::{DefaultAction, SignalError};
 use crate::vfs::{Access, Credentials, InodeKind, Mode, ProcNode, VfsError};
 use crate::{
     syscall::{
-        SYS_CHROOT, SYS_CLOSE, SYS_DUP, SYS_GETPID, SYS_GETPPID, SYS_IOCTL, SYS_IPC_CALL,
-        SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT, SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL,
-        SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND,
-        SYS_OPEN, SYS_PIPE, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_READ, SYS_RENAME, SYS_SCHED_YIELD,
-        SYS_SIGACTION, SYS_SPAWN, SYS_STAT, SYS_UNAME, SYS_UNLINK, SYS_WRITE,
+        SYS_CHDIR, SYS_CHROOT, SYS_CLOSE, SYS_DUP, SYS_GETCWD, SYS_GETPID, SYS_GETPPID,
+        SYS_IOCTL, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT, SYS_IPC_REPLY,
+        SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_NANOSLEEP,
+        SYS_NET_RECV, SYS_NET_SEND, SYS_OPEN, SYS_PIPE, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_READ,
+        SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGACTION, SYS_SPAWN, SYS_STAT, SYS_UNAME, SYS_UNLINK,
+        SYS_WRITE,
     },
     Kernel, KernelError,
 };
@@ -105,6 +106,26 @@ pub enum SysRequest<'a> {
     /// the root (closes the historical chroot+cwd escape).
     Chroot {
         path: &'a str,
+    },
+    /// chdir(path) — R10-A (ADR-0066): move the caller's working
+    /// directory. The path resolves with the same x-bit walk and
+    /// chroot clamp every relative path uses; the target must be a
+    /// directory (ENOTDIR otherwise). No capability rule beyond the
+    /// walk's own execute bits — chdir changes no authority, only
+    /// the base future RELATIVE resolutions start from (the same
+    /// posture chroot-entries have: the x bits ARE the gate).
+    Chdir {
+        path: &'a str,
+    },
+    /// getcwd(buf) — R10-A (ADR-0066): the caller's working directory
+    /// as an absolute path (relative to its own chroot root: '/' when
+    /// cwd == root — the honest confined answer, never a host-truth
+    /// the domain cannot walk). The executor writes the path into
+    /// `buf` (NUL-terminated, '/'-prefixed) and returns the byte
+    /// length; `out` is the kernel-side scratch the ABI layer fills
+    /// before the user copy.
+    Getcwd {
+        out: &'a mut [u8],
     },
     /// mkdir(path, mode).
     Mkdir {
@@ -914,6 +935,33 @@ impl<const N: usize> Kernel<N> {
                 d.cwd = jail;
                 Ok(SysValue::Unit)
             }
+            SysRequest::Chdir { path } => {
+                // R10-A: resolve with the caller's own root/cwd/creds
+                // (the x-bit walk IS the gate — see the request's doc).
+                let id = self
+                    .vfs
+                    .resolve(root, cwd, path, creds)
+                    .map_err(SysError::Vfs)?;
+                if self.vfs.kind_of(id) != Some(InodeKind::Dir) {
+                    return Err(SysError::Vfs(VfsError::NotADirectory));
+                }
+                // `resolve` returned a live InodeRef; the walk's execute
+                // bits already ran inside it. The cwd move is pure
+                // position — no capability change either way.
+                let d = self.domain_mut(domain_id).map_err(into_sys)?;
+                d.cwd = id;
+                Ok(SysValue::Unit)
+            }
+            SysRequest::Getcwd { out } => {
+                // R10-A: the VFS owns the walk (path_from_root); the
+                // chroot root is the floor and '/' is the honest
+                // confined answer at it.
+                let n = self
+                    .vfs
+                    .path_from_root(root, cwd, out)
+                    .map_err(SysError::Vfs)?;
+                Ok(SysValue::Count(n))
+            }
             SysRequest::Mkdir { path, mode } => {
                 let parent = self
                     .vfs
@@ -1543,6 +1591,8 @@ fn syscall_nr(req: &SysRequest<'_>) -> u8 {
         SysRequest::GetPid => SYS_GETPID,
         SysRequest::GetPpid => SYS_GETPPID,
         SysRequest::Uname => SYS_UNAME,
+        SysRequest::Chdir { .. } => SYS_CHDIR,
+        SysRequest::Getcwd { .. } => SYS_GETCWD,
     }
 }
 

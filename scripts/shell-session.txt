@@ -1,10 +1,35 @@
-
 echo hello from aegis-sh
+pwd
+cd /pub
+pwd
 mkdir /pub/shdir
 cp /pub/round-j.txt /pub/shdir/copy.txt
 cat /pub/shdir/copy.txt
-ls /pub
-mv /pub/shdir/copy.txt /pub/shdir/moved.txt
-rm /pub/shdir/moved.txt
+head 12 /pub/shdir/copy.txt
+tail 8 /pub/shdir/copy.txt
+wc /pub/shdir/copy.txt
+stat /pub/shdir/copy.txt
+touch /pub/shdir/fresh.txt
 ls /pub/shdir
+tree /pub
+du /pub
+whoami
+uname
+hostname
+date
+uptime
+ps
+env
+true
+false
+history
+version
+help
+mv /pub/shdir/copy.txt /pub/shdir/moved.txt
+rm /pub/shdir/fresh.txt
+rmdir /pub/shdir
+ls /pub
+cd /
+pwd
+cat /etc/os-release
 exit

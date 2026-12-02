@@ -1347,3 +1347,211 @@ fn procfs_self_names_the_caller() {
     );
     let _ = k.syscall(SERVICE, SysRequest::Close { fd }).unwrap();
 }
+
+// ── R10-A (ADR-0066): chdir/getcwd — the working-directory pair ──
+
+#[test]
+fn chdir_getcwd_round_trip() {
+    let mut k = kernel_with_tree();
+    // The starting truth: '/' (a fresh domain's cwd is the root).
+    let mut buf = [0u8; 128];
+    match k
+        .syscall(
+            SERVICE,
+            SysRequest::Getcwd {
+                out: &mut buf[..],
+            },
+        )
+        .unwrap()
+    {
+        SysValue::Count(n) => assert_eq!(&buf[..n], b"/"),
+        other => panic!("{:?}", other),
+    }
+    // cd /pub — the world-writable scratch dir.
+    assert_eq!(
+        k.syscall(SERVICE, SysRequest::Chdir { path: "/pub" }),
+        Ok(SysValue::Unit)
+    );
+    // pwd answers '/pub' (absolute, root-relative).
+    match k
+        .syscall(
+            SERVICE,
+            SysRequest::Getcwd {
+                out: &mut buf[..],
+            },
+        )
+        .unwrap()
+    {
+        SysValue::Count(n) => assert_eq!(&buf[..n], b"/pub"),
+        other => panic!("{:?}", other),
+    }
+    // A RELATIVE open now resolves from /pub — the whole point of a
+    // working directory.
+    let fd = match k
+        .syscall(
+            SERVICE,
+            SysRequest::Open {
+                path: "here.txt",
+                mode: Mode(0o644),
+                create: true,
+                read: true,
+                write: true,
+                truncate: false,
+                excl: false,
+            },
+        )
+        .unwrap()
+    {
+        SysValue::Fd(fd) => fd,
+        other => panic!("{:?}", other),
+    };
+    k.syscall(SERVICE, SysRequest::Write { fd, bytes: b"pub-cwd" })
+        .unwrap();
+    let mut rbuf = [0u8; 16];
+    match k
+        .syscall(
+            SERVICE,
+            SysRequest::Read {
+                fd,
+                buf: &mut rbuf[..],
+            },
+        )
+        .unwrap()
+    {
+        // The cursor is past the write — 0 is EOF, the write DID land.
+        SysValue::Count(n) => assert_eq!(n, 0),
+        other => panic!("{:?}", other),
+    }
+    k.syscall(SERVICE, SysRequest::Close { fd }).unwrap();
+    // cd .. from /pub → back to '/' (the walk is the resolver's own).
+    assert_eq!(
+        k.syscall(SERVICE, SysRequest::Chdir { path: ".." }),
+        Ok(SysValue::Unit)
+    );
+    match k
+        .syscall(
+            SERVICE,
+            SysRequest::Getcwd {
+                out: &mut buf[..],
+            },
+        )
+        .unwrap()
+    {
+        SysValue::Count(n) => assert_eq!(&buf[..n], b"/"),
+        other => panic!("{:?}", other),
+    }
+}
+
+#[test]
+fn chdir_refuses_files_and_getcwd_survives_it() {
+    let mut k = kernel_with_tree();
+    // /home/notes.txt is a FILE: chdir answers ENOTDIR.
+    assert_eq!(
+        k.syscall(SERVICE, SysRequest::Chdir { path: "/home/notes.txt" }),
+        Err(SysError::Vfs(VfsError::NotADirectory))
+    );
+    // The cwd is UNCHANGED by the refusal.
+    let mut buf = [0u8; 128];
+    match k
+        .syscall(
+            SERVICE,
+            SysRequest::Getcwd {
+                out: &mut buf[..],
+            },
+        )
+        .unwrap()
+    {
+        SysValue::Count(n) => assert_eq!(&buf[..n], b"/"),
+        other => panic!("{:?}", other),
+    }
+    // A missing dir answers NotFound, cwd still '/'.
+    assert_eq!(
+        k.syscall(SERVICE, SysRequest::Chdir { path: "/no/such" }),
+        Err(SysError::Vfs(VfsError::NotFound))
+    );
+}
+
+#[test]
+fn getcwd_under_chroot_is_the_confined_path() {
+    let mut k = kernel_with_tree();
+    // chroot /pub, then cd into a subdir: the printed path is
+    // relative to the JAIL, '/' when back at the jail root — the
+    // honest confined answer, never a host-truth escape.
+    k.syscall(SUPERVISOR, SysRequest::Mkdir {
+        path: "/pub/inner",
+        mode: Mode(0o777),
+    })
+    .unwrap();
+    assert_eq!(
+        k.syscall(SERVICE, SysRequest::Chroot { path: "/pub" }),
+        Ok(SysValue::Unit)
+    );
+    assert_eq!(
+        k.syscall(SERVICE, SysRequest::Chdir { path: "inner" }),
+        Ok(SysValue::Unit)
+    );
+    let mut buf = [0u8; 128];
+    match k
+        .syscall(
+            SERVICE,
+            SysRequest::Getcwd {
+                out: &mut buf[..],
+            },
+        )
+        .unwrap()
+    {
+        SysValue::Count(n) => assert_eq!(&buf[..n], b"/inner"),
+        other => panic!("{:?}", other),
+    }
+    // '..' to the jail root: getcwd answers '/' — the CLAMPED root,
+    // not the host's /pub.
+    assert_eq!(
+        k.syscall(SERVICE, SysRequest::Chdir { path: ".." }),
+        Ok(SysValue::Unit)
+    );
+    match k
+        .syscall(
+            SERVICE,
+            SysRequest::Getcwd {
+                out: &mut buf[..],
+            },
+        )
+        .unwrap()
+    {
+        SysValue::Count(n) => assert_eq!(&buf[..n], b"/"),
+        other => panic!("{:?}", other),
+    }
+}
+
+#[test]
+fn getcwd_refuses_a_buffer_that_cannot_hold_the_path() {
+    let mut k = kernel_with_tree();
+    assert_eq!(
+        k.syscall(SERVICE, SysRequest::Chdir { path: "/pub" }),
+        Ok(SysValue::Unit)
+    );
+    // A 2-byte buffer cannot hold "/pub" — NameTooLong, never a
+    // truncated lie.
+    let mut tiny = [0u8; 2];
+    assert_eq!(
+        k.syscall(
+            SERVICE,
+            SysRequest::Getcwd {
+                out: &mut tiny[..],
+            }
+        ),
+        Err(SysError::Vfs(VfsError::NameTooLong))
+    );
+}
+
+#[test]
+fn chdir_getcwd_are_in_every_shipped_service_surface() {
+    // R10-A: the pair rides the service profile AND its degraded
+    // set (position, not authority — the getpid/uname posture).
+    let p = service_profile();
+    assert!(p.syscalls.is_allowed(40).unwrap() && p.syscalls.is_allowed(41).unwrap());
+    assert!(
+        p.degraded_syscalls.is_allowed(40).unwrap()
+            && p.degraded_syscalls.is_allowed(41).unwrap()
+    );
+}

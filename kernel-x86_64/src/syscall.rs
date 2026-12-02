@@ -49,18 +49,18 @@ use aegis_os::syscall::gate;
 use aegis_os::syscall::Abi;
 #[cfg(not(test))]
 use aegis_os::syscall::{
-    SYSCALL_COUNT, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_DEVREG, SYS_EXEC, SYS_EXIT, SYS_FORK,
-    SYS_GETPID, SYS_GETPPID, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV, SYS_IPC_RECV_WAIT,
-    SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP,
-    SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND, SYS_PIPE_READ, SYS_PIPE_WRITE, SYS_RENAME,
-    SYS_SCHED_YIELD, SYS_SIGACTION, SYS_SIGRETURN, SYS_STAT, SYS_UNAME, SYS_UNLINK, SYS_WAIT,
-    SYS_WRITE,
+    SYSCALL_COUNT, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_DEVREG, SYS_EXEC, SYS_EXIT,
+    SYS_FORK, SYS_GETCWD, SYS_GETPID, SYS_GETPPID, SYS_IPC_CALL, SYS_IPC_GRANT, SYS_IPC_RECV,
+    SYS_IPC_RECV_WAIT, SYS_IPC_REPLY, SYS_IPC_SEND, SYS_KILL, SYS_LISTDIR, SYS_MKDIR, SYS_MMAP,
+    SYS_MUNMAP, SYS_NANOSLEEP, SYS_NET_RECV, SYS_NET_SEND, SYS_PIPE_READ, SYS_PIPE_WRITE,
+    SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGACTION, SYS_SIGRETURN, SYS_STAT, SYS_UNAME, SYS_UNLINK,
+    SYS_WAIT, SYS_WRITE,
 };
 #[cfg(test)]
 use aegis_os::syscall::{
-    SYSCALL_COUNT, SYS_CLOCK_GETTIME, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETPID, SYS_GETPPID,
-    SYS_KILL, SYS_LISTDIR, SYS_NANOSLEEP, SYS_RENAME, SYS_SCHED_YIELD, SYS_SIGRETURN, SYS_STAT,
-    SYS_UNAME, SYS_WAIT, SYS_WRITE,
+    SYSCALL_COUNT, SYS_CHDIR, SYS_CLOCK_GETTIME, SYS_EXEC, SYS_EXIT, SYS_FORK, SYS_GETCWD,
+    SYS_GETPID, SYS_GETPPID, SYS_KILL, SYS_LISTDIR, SYS_NANOSLEEP, SYS_RENAME, SYS_SCHED_YIELD,
+    SYS_SIGRETURN, SYS_STAT, SYS_UNAME, SYS_WAIT, SYS_WRITE,
 };
 
 /// errno values this layer returns (negated, Linux-style, in RAX).
@@ -218,6 +218,12 @@ mod tests {
         assert_eq!(translate_nr(63, true), Some(SYS_UNAME as u64));
         // E5-1/ADR-0054: getppid(110) joins too.
         assert_eq!(translate_nr(110, true), Some(SYS_GETPPID as u64));
+        // R10-A/ADR-0066: the working-directory pair joins — chdir(80)
+        // -> SYS_CHDIR (40), getcwd(79) -> SYS_GETCWD (41). Both past
+        // the sub-64 collision belt, so internal mode's raw 40/41
+        // reach the same arms (pinned in the hybrid test below).
+        assert_eq!(translate_nr(80, true), Some(SYS_CHDIR as u64));
+        assert_eq!(translate_nr(79, true), Some(SYS_GETCWD as u64));
         for nr in [4u64, 12, 32, 64, 293] {
             assert_eq!(translate_nr(nr, true), None, "nr {nr}");
         }
@@ -233,6 +239,10 @@ mod tests {
         assert_eq!(translate_nr(13, false), Some(13));
         assert_eq!(translate_nr(63, false), Some(63));
         assert_eq!(translate_nr(256, false), Some(256)); // dies in normalize, not here
+        // R10-A: internal 40/41 pass through raw to the same arms
+        // (the K22 discipline — no legacy translation hijacks them).
+        assert_eq!(translate_nr(40, false), Some(40));
+        assert_eq!(translate_nr(41, false), Some(41));
     }
 
     #[test]
@@ -392,6 +402,12 @@ mod exec {
             Decision::Allowed if nr8 == SYS_GETPPID => sys_getppid(run),
             Decision::Allowed if nr8 == SYS_UNAME => sys_uname(run, a1),
             Decision::Allowed if nr8 == SYS_CHROOT => sys_chroot(run, a1),
+            // R10-A (ADR-0066): the working-directory pair — the
+            // shell's `cd`/`pwd`. Linux 80/79 through the whitelist;
+            // internal 40/41 reach the same arms (no collision, the
+            // K22 discipline).
+            Decision::Allowed if nr8 == SYS_CHDIR => sys_chdir(run, a1),
+            Decision::Allowed if nr8 == SYS_GETCWD => sys_getcwd(run, a1, a2),
             Decision::Allowed if nr8 == SYS_MMAP => sys_mmap(run, a1, a2, a3, _a4, linux_abi),
             Decision::Allowed if nr8 == SYS_MUNMAP => sys_munmap(run, a1, a2),
             Decision::Allowed if nr8 == SYS_FORK => sys_fork(run),
@@ -1185,6 +1201,79 @@ mod exec {
             Ok(v) => sysabi::rax_of(v),
             Err(e) => sysabi::errno_of(&e) as u64,
         }
+    }
+
+    /// chdir(2) — R10-A (ADR-0066): the working-directory move. Same
+    /// shape as sys_chroot's read-and-execute: one user path, one
+    /// core request, the errno rides back untouched. Linux nr 80 and
+    /// internal 40 both land here.
+    fn sys_chdir(run: &mut crate::sched::context::UserRun, path_va: u64) -> u64 {
+        use aegis_os::sys::SysRequest;
+        let Some(k) = context::kernel_mut() else {
+            return (-ENOSYS) as u64;
+        };
+        let mut pathbuf = [0u8; sysabi::MAX_PATH];
+        let len = match read_user_path(run, k, path_va, &mut pathbuf) {
+            Ok(l) => l,
+            Err(e) => return e as u64,
+        };
+        let Ok(path) = core::str::from_utf8(&pathbuf[..len]) else {
+            return (-EINVAL) as u64;
+        };
+        match k.execute(run.domain, SysRequest::Chdir { path }) {
+            Ok(v) => sysabi::rax_of(v),
+            Err(e) => sysabi::errno_of(&e) as u64,
+        }
+    }
+
+    /// getcwd(2) — R10-A (ADR-0066): the working directory's path
+    /// into a user buffer. The core builds the bytes (kernel-side
+    /// scratch, no double-fetch), the arm validates the user range
+    /// and copies out under the blessed SMAP window — the exact
+    /// sys_uname discipline. The return is the byte length (Linux
+    /// returns the same thing; the caller sized the buffer).
+    fn sys_getcwd(
+        run: &mut crate::sched::context::UserRun,
+        buf_va: u64,
+        buf_len: u64,
+    ) -> u64 {
+        use crate::mm::user_range::copy_out_bytes;
+        if buf_len == 0 || buf_len > sysabi::MAX_READ as u64 {
+            return (-EINVAL) as u64;
+        }
+        if !validate_user_range(run, buf_va, buf_len, sysabi::MAX_READ as u64) {
+            let _ = context::kernel_mut().map(|k| k.report_fault(run.domain));
+            return (-EFAULT) as u64;
+        }
+        let Some(k) = context::kernel_mut() else {
+            return (-ENOSYS) as u64;
+        };
+        // Kernel-side build first: the path cannot exceed MAX_PATH
+        // (NAME_MAX-bounded hops), so a fixed scratch answers every
+        // honest shape.
+        let mut scratch = [0u8; sysabi::MAX_PATH];
+        let n = match k.execute(
+            run.domain,
+            SysRequest::Getcwd {
+                out: &mut scratch[..buf_len as usize],
+            },
+        ) {
+            Ok(v) => match v {
+                aegis_os::sys::SysValue::Count(n) => n,
+                _ => 0,
+            },
+            Err(e) => return sysabi::errno_of(&e) as u64,
+        };
+        IN_USER_COPY.store(true, Ordering::SeqCst);
+        if crate::hw::smap_active() {
+            crate::hw::stac();
+        }
+        let _ = copy_out_bytes(buf_va, &scratch[..n], &|va, b| memops::write_u8_va(va, b));
+        if crate::hw::smap_active() {
+            crate::hw::clac();
+        }
+        IN_USER_COPY.store(false, Ordering::SeqCst);
+        n as u64
     }
 
     /// sched_yield(2) — ADR-0023 D3: charge the slice, then either

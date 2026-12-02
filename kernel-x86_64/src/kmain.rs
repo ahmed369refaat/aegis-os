@@ -1449,12 +1449,13 @@ pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
     // device and proc homes, plain dirs until then), /bin (the exec
     // registry's path home). Same supervisor pattern: uid 0 prepares,
     // then dies before ring 3 ever runs.
-    const BOOT_TREE: [(&str, u16); 5] = [
+    const BOOT_TREE: [(&str, u16); 6] = [
         ("/pub", 0o777),
         ("/tmp", 0o777),
         ("/dev", 0o755),
         ("/proc", 0o755),
         ("/bin", 0o755),
+        ("/etc", 0o755),  // R10-C: the vendor layer's mount point
     ];
     let supervisor_ok = matches!(
         k.create_domain_with(13, aegis_os::profile::service_profile(), 0, 0, 0),
@@ -6160,6 +6161,27 @@ fn product_runtime<const N: usize>(
             .expect("table push");
     }
     let table = table.reorder_topological().expect("the DAG settles");
+    // R10-C (ADR-0068): the VENDOR layer's /etc — the distro-construction
+    // protocol's mount. If the boot's ext2 read found /etc/os-release on
+    // the disk (the vendor's own image carries it), the bytes install
+    // VERBATIM into the VFS as /etc/os-release: the machine's upper
+    // construction is whatever the COMPANY supplied — never
+    // kernel-compiled identity. A disk without a vendor layer mounts
+    // nothing (the honest skip printed at read time).
+    if let Some(bytes) = crate::drvstack::ext2::os_release_bytes() {
+        match k.install_vendor_file("/etc/os-release", bytes) {
+            Ok(()) => {
+                let mut b = [0u8; 20];
+                line(&mut out, &["[ETC ] /etc/os-release: ", strutil::dec(bytes.len() as u64, &mut b), " vendor bytes installed — the company's construction mounted"]);
+            }
+            Err(_) => {
+                line(&mut out, &["[ETC ] /etc/os-release: the VFS refused the install — halting"]);
+                hw::halt_forever();
+            }
+        }
+    } else {
+        line(&mut out, &["[ETC ] no vendor /etc on this disk — the plain kernel image"]);
+    }
     // R8 (the product GUI): arm the text console BEFORE PID 1 spawns,
     // so every line of the session (the supervisor's own marker, the
     // shell's echo, the answers) mirrors to the window from the very

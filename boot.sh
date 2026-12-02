@@ -574,7 +574,11 @@ case "${1:-}" in
   --verify-product)
     MODE=product
     QEMU_TIMEOUT_PRODUCT=45
-    EXTRA_GREPS=()
+    EXTRA_GREPS=(
+      "[R4] product services up: /bin/pkg + /bin/sh under PID 1, forever"  # the table supervisor
+      "[ETC ] /etc/os-release: "  # R10-C: the vendor bytes mounted
+      "[SH] up"  # the shell banner (the operator's console)
+    )
     ;;
   # R3-A/1 (ADR-0057): the e1000e lane — the Intel NIC family
   # BEYOND e1000. QEMU's e1000e (82574L, PCI id 8086:10d3) is driven
@@ -752,13 +756,38 @@ case "${1:-}" in
       "[TTY] armed: isa irq 4"  # the IRQ-driven TTY (the interrupt -> ring chain, live)
       "[SH] up"  # init execve'd /bin/sh; the shell banner
       "[SH] e hello from aegis-sh"  # echo: write(2) to fd 1
+      "[SH] p /"  # pwd: getcwd(79) at the root — the R10-A pair live
+      "[SH] cd /pub -> /pub"  # cd: chdir(80) + the getcwd round-trip witness
+      "[SH] p /pub"  # pwd after the move: the relative-base changed
       "[SH] mkdir /pub/shdir: ok"  # mkdir(83)
       "[SH] cp /pub/round-j.txt /pub/shdir/copy.txt 21 bytes"  # open+read+write(O_CREAT)
       "[SH] c /pub/shdir/copy.txt: aegis file roundtrip"  # the copy round-trips byte-exact
-      "[SH] l /pub: "  # getdents64(259): the names line
-      " shdir"  # ...including the directory the shell just made
+      "head /pub/shdir/copy.txt: "  # head N: the bounded byte slice
+      "tail /pub/shdir/copy.txt: "  # tail N: the last-N bytes slice
+      "w /pub/shdir/copy.txt: 1 lines 21 bytes"  # wc: lines + bytes counted
+      "s /pub/shdir/copy.txt: file size 21"  # stat: the 24-byte record decoded (R10-B)
+      "touch /pub/shdir/fresh.txt: ok"  # touch: O_CREAT-if-absent
+      "[SH] l /pub/shdir"  # getdents64(259): the names line
+      "[SH] t /pub"  # tree: the one-level listing
+      "[SH] d /pub: "  # du: the children's bytes summed
+      "[SH] w uid "  # whoami: the uid line from /proc/self
+      "[SH] u AegisOS"  # uname: the utsname fields
+      "[SH] h aegis"  # hostname: the nodename field
+      "[SH] d uptime "  # date: CLOCK_MONOTONIC since boot
+      "[SH] up "  # uptime: the seconds count
+      "[SH] ps"  # ps: PID/PPID + the /proc/self witness
+      "[SH] env"  # env: the declared environment
+      "[SH] true"  # true: the no-op success
+      "[SH] false"  # false: the no-op failure
+      "[SH] history"  # history: the command ring
+      "aegis-sh R10"  # version: the build identity
+      "help                 this list"  # help: the full command list printed
       "[SH] mv /pub/shdir/copy.txt /pub/shdir/moved.txt 21 bytes"  # copy + unlink
-      "[SH] rm /pub/shdir/moved.txt: ok"  # unlink(87)
+      "[SH] rm /pub/shdir/fresh.txt: ok"  # unlink(87)
+      "[SH] rmdir /pub/shdir: ok"  # rmdir: the empty-dir unlink fold
+      "[SH] l /pub: "  # getdents64(259): the names line
+      "[SH] cd / -> /"  # cd back to the root
+      "c /etc/os-release: ID=aegis"  # the vendor layer's identity, read from the mounted /etc (R10-C)
       "[SH] x"  # the clean session end
     )
     ;;
@@ -800,6 +829,16 @@ if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
   echo "error: qemu-system-x86_64 not found (Debian/Ubuntu: apt-get install qemu-system-x86)" >&2
   exit 127
 fi
+
+# R10: stray-QEMU guard — a previous lane's timeout TERMs QEMU but a TCG
+# guest deep in a device wait can survive the TERM and keep the disk image
+# write-locked; the NEXT lane then fails on "Failed to get \"write\" lock"
+# without ever booting (found live twice in this round). Kill any
+# leftover emulator that holds OUR image before this lane boots.
+for pid in $(pgrep -f 'qemu-system-x86_64.*aegis' 2>/dev/null); do
+  kill -9 "$pid" 2>/dev/null || true
+done
+sleep 0.3
 
 # -no-reboot turns a triple fault into a clean QEMU exit instead of a loop.
 QEMU_ARGS=("${MACHINE_ARGS[@]}" -kernel "$IMAGE" -display none -serial stdio -no-reboot)

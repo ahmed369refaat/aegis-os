@@ -75,6 +75,12 @@ pub fn linux_nr_to_core(nr: u64) -> Option<u64> {
         39 => Some(SYS_GETPID as u64),  // getpid(2) — E2-1/ADR-0052: the caller's own pid
         110 => Some(SYS_GETPPID as u64), // getppid(2) — E5-1/ADR-0054: the parent's pid
         63 => Some(SYS_UNAME as u64),   // uname(2) — E5-2/ADR-0054: the utsname contract
+        // R10-A (ADR-0066): the working-directory pair — the shell's
+        // `cd`/`pwd`. Linux 80/79, no sub-64 collision: internal 40/41
+        // are past the collision belt (33..39) and no hybrid-table
+        // legacy translation touches either number (the K22 lesson).
+        80 => Some(SYS_CHDIR as u64),   // chdir(2) — the working directory moves
+        79 => Some(SYS_GETCWD as u64),   // getcwd(2) — the working directory's path
         _ => None,                      // the whitelist's edge
     }
 }
@@ -220,6 +226,19 @@ pub const SYS_GETPPID: u8 = 38;
 /// page-checked user buffer (the kernel side fills and copies out;
 /// this constant is the mask's number).
 pub const SYS_UNAME: u8 = 39;
+
+/// R10-A (ADR-0066): chdir(2) — move the caller's working directory.
+/// Linux 80 through the v1 whitelist; internal 40 is past the
+/// sub-64 collision belt (33..39), so an internal-ABI domain's
+/// `SYS_CHDIR` also reaches the arm it names (the K22 discipline).
+/// The executor resolves the path (x-bit walk, chroot-clamped) and
+/// requires a directory kind; the domain's cwd ref follows it.
+pub const SYS_CHDIR: u8 = 40;
+/// R10-A (ADR-0066): getcwd(2) — the working directory's absolute
+/// path, rebuilt root-ward from the VFS parent chain (no '..' games,
+/// the chroot clamp is honored: the path is expressed RELATIVE TO the
+/// domain's own chroot root, '/' when cwd == root). Linux 79.
+pub const SYS_GETCWD: u8 = 41;
 
 pub const SYS_EXIT: u8 = 63;
 

@@ -1,3 +1,23 @@
+## R10 (2026-12-02) — the user's own work order: full drivers, full shell, the vendor layer
+
+- **R10-A (ADR-0066)**: chdir(2)/getcwd(2) join the v1 whitelist
+  (Linux 80/79 → internal 40/41) with the core executors, the kernel
+  arms, the profile bits (service + degraded), the VFS
+  `path_from_root` walk, and five host tests. Additions-inside-v1.
+- **R10-B (ADR-0067)**: the FULL shell — 34 commands (echo ls cat
+  mkdir rmdir rm cp mv touch stat head tail wc du tree pwd cd ps kill
+  whoami hostname uname env date uptime sleep free clear true false
+  history version help shutdown poweroff halt reboot exit), the cage
+  widened to the CANONICAL extent, backspace erase, and a 35-grep
+  shell lane over the new session.
+- **R10-C (ADR-0068)**: the VENDOR /etc layer — the
+  distro-construction protocol: /etc/os-release rides the vendor's
+  own disk image (AEGIS_VENDOR_* env overrides), the boot reads it
+  through the validated policy-core parsers on BOTH transports, and
+  `install_vendor_file` mounts the bytes verbatim before PID 1
+  spawns. Any company's construction mounts dynamically — never
+  kernel-compiled identity.
+
 # Changelog
 
 ## R7 (2026-12-01, part 4): the virtio bring-up lands; the UEFI/OVMF + the NVIDIA lines recorded

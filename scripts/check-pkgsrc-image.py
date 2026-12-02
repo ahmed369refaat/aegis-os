@@ -47,7 +47,9 @@ check(struct.unpack_from('<H', sb, 56)[0] == 0xEF53, 'ext2 magic missing')
 inodes_count = struct.unpack_from('<I', sb, 0)[0]
 blocks_count = struct.unpack_from('<I', sb, 4)[0]
 inode_size = struct.unpack_from('<H', sb, 88)[0]
-check(inodes_count == 27, f'inodes_count is {inodes_count}, not 27')
+# R10-C (ADR-0068): 27 -> 28 — the vendor layer's /etc adds the
+# dir inode 23 and os-release's 24.
+check(inodes_count == 28, f'inodes_count is {inodes_count}, not 28')
 check(blocks_count == 128, f'blocks_count is {blocks_count}, not 128')
 check(inode_size == 128, f'inode_size is {inode_size}, not 128')
 gdt = img[FS + 2 * BS:FS + 2 * BS + 32]

@@ -5,12 +5,218 @@
 // there — they are used by the boot build. The host tests drive the
 // pure logic that stays.
 #![cfg_attr(test, allow(unused_imports, unused_mut, dead_code))]
+// SAFETY discipline (module-level): the one static-mut slot below
+// (the vendor /etc store) is written once at boot — driver stack,
+// IF=0, before any domain that could read /etc exists — and read
+// only afterwards; every access is documented at the site.
+#![allow(unsafe_code)]
 
 use crate::strutil;
 use crate::strutil::line;
 
 /// The pool owner tag for the ext2 slice's AHCI frames.
 pub const EXT2_OWNER: u32 = 49;
+
+/// ── R10-C (ADR-0068): the VENDOR layer's /etc read ──
+/// The distro-construction protocol's kernel half: read
+/// /etc/os-release off the SAME filesystem every other boot file
+/// rode (root dir → `etc` → `os-release` → inode → the direct
+/// blocks), and hand the VERBATIM bytes to the caller (kmain's
+/// product path installs them through `install_vendor_file` —
+/// THE VFS node's bytes are whatever the VENDOR supplied, never
+/// kernel-compiled identity). One shared walk, both transports (AHCI
+/// and ramdisk) call it with their own `load`. The /etc tree is
+/// OPTIONAL on the image (a lane without a vendor layer skips
+/// honestly); a malformed walk is the same refusal every other file
+/// read prints. Returns the bytes (None = absent/refused — the
+/// marker says which).
+pub(crate) fn etc_os_release_read(
+    out: &mut dyn FnMut(&str),
+    load: &dyn Fn(u64, &mut [u8; 512]) -> bool,
+    base: u64,
+    sb: &aegis_os::ext2::Superblock,
+    itable: u32,
+    root: &aegis_os::ext2::Inode,
+    mut sec: &mut [u8; 512],
+) -> Option<&'static [u8]> {
+    // R10-C (ADR-0068/0069): the VENDOR layer's /etc read — FLAT on
+    // purpose: the AHCI step's frame was 88 bytes from the guard page
+    // (found live: driver_stack_step faulted writing __stack_guard+0x58
+    // when this walk held Inode::parse/dir_lookup frames and a stack
+    // result). The walk is find_dirent + manual inode fields (mode@0,
+    // size@4, block0@40 — the same offsets Inode::parse reads), one
+    // sector buffer, one static scratch: ~zero new stack under a call
+    // that already runs at the deepest point of the boot.
+    // Root dir → `etc` (the root inode's block).
+    if root.block0 >= sb.blocks_count || !load(base + u64::from(root.block0) * 2, sec) {
+        line(out, &["[ETC ] root-dir re-read failed — no vendor /etc"]);
+        return None;
+    }
+    let etc_ino = match aegis_os::ext2::find_dirent(sec, root.size, b"etc") {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            // The HONEST absent case: this image carries no vendor
+            // layer (a lane's own fixture; a vendor's disk always has it).
+            line(out, &["[ETC ] no /etc directory on this image — no vendor layer mounted"]);
+            return None;
+        }
+        Err(e) => {
+            line(out, &["[ETC ] root-dir walk refused (hostile dirent): ", err_name(&e)]);
+            return None;
+        }
+    };
+    // `etc`'s inode fields off the inode table's sector.
+    let e_byte = match sb.inode_byte(itable, etc_ino) {
+        Ok(b) => b,
+        Err(_) => {
+            line(out, &["[ETC ] etc inode geometry refused — refusing"]);
+            return None;
+        }
+    };
+    if !load(base + e_byte / 512, sec) {
+        line(out, &["[ETC ] etc inode read failed — refusing"]);
+        return None;
+    }
+    let (e_off, e_rem) = ((e_byte % 512) as usize, sb.inode_size as usize);
+    if sec.len() < e_off + e_rem {
+        line(out, &["[ETC ] etc inode parse refused — refusing"]);
+        return None;
+    }
+    let e_mode = u16::from_le_bytes([sec[e_off], sec[e_off + 1]]);
+    let e_size = u32::from_le_bytes([
+        sec[e_off + 4],
+        sec[e_off + 5],
+        sec[e_off + 6],
+        sec[e_off + 7],
+    ]);
+    let e_blk0 = u32::from_le_bytes([
+        sec[e_off + 40],
+        sec[e_off + 41],
+        sec[e_off + 42],
+        sec[e_off + 43],
+    ]);
+    if e_mode & 0xF000 != 0x4000 {
+        line(out, &["[ETC ] /etc is not a directory — refusing"]);
+        return None;
+    }
+    if e_blk0 >= sb.blocks_count || !load(base + u64::from(e_blk0) * 2, sec) {
+        line(out, &["[ETC ] etc directory read failed — refusing"]);
+        return None;
+    }
+    // `etc` dir → `os-release` (bounded by the dir's declared size).
+    let osr_ino = match aegis_os::ext2::find_dirent(sec, e_size, b"os-release") {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            line(out, &["[ETC ] /etc carries no os-release — no vendor layer mounted"]);
+            return None;
+        }
+        Err(e) => {
+            line(out, &["[ETC ] etc walk refused (hostile dirent): ", err_name(&e)]);
+            return None;
+        }
+    };
+    // os-release's inode fields.
+    let o_byte = match sb.inode_byte(itable, osr_ino) {
+        Ok(b) => b,
+        Err(_) => {
+            line(out, &["[ETC ] os-release inode geometry refused — refusing"]);
+            return None;
+        }
+    };
+    if !load(base + o_byte / 512, sec) {
+        line(out, &["[ETC ] os-release inode read failed — refusing"]);
+        return None;
+    }
+    let (o_off, _) = ((o_byte % 512) as usize, sb.inode_size as usize);
+    let n = u32::from_le_bytes([
+        sec[o_off + 4],
+        sec[o_off + 5],
+        sec[o_off + 6],
+        sec[o_off + 7],
+    ]) as usize;
+    let o_blk0 = u32::from_le_bytes([
+        sec[o_off + 40],
+        sec[o_off + 41],
+        sec[o_off + 42],
+        sec[o_off + 43],
+    ]);
+    // 186 bytes is the fixture's bound (a one-block file: every real
+    // os-release is; a vendor needing more gets the typed refusal).
+    if n == 0 || n > OS_RELEASE_MAX {
+        line(out, &["[ETC ] os-release size outside the mount bound — refusing"]);
+        return None;
+    }
+    if o_blk0 >= sb.blocks_count || !load(base + u64::from(o_blk0) * 2, sec) {
+        line(out, &["[ETC ] os-release data read failed — refusing"]);
+        return None;
+    }
+    // SAFETY: boot-time, IF=0, single-threaded — the static scratch
+    // is written here once and read by the caller immediately.
+    unsafe {
+        OS_RELEASE_READ = [0; OS_RELEASE_MAX];
+        OS_RELEASE_READ[..n].copy_from_slice(&sec[..n]);
+    }
+    line(
+        out,
+        &[
+            "[ETC ] /etc/os-release: ",
+            strutil::dec(n as u64, &mut [0u8; 20]),
+            " vendor bytes read off the disk — the distro layer's identity",
+        ],
+    );
+    // SAFETY: as above — the slice borrows the static read scratch.
+    Some(unsafe { &OS_RELEASE_READ[..n] })
+}
+
+// ── R10-C (ADR-0068): the vendor /etc layer's boot-time store ──
+// /etc/os-release bytes, read once at boot by either transport
+// (AHCI or ramdisk — whoever gets there first; write-once after),
+// held for kmain's product path to install through
+// `install_vendor_file`. 186 bytes is the fixture's own bound.
+pub(crate) const OS_RELEASE_MAX: usize = 186;
+static mut OS_RELEASE: [u8; OS_RELEASE_MAX] = [0; OS_RELEASE_MAX];
+// ADR-0069: the read's scratch — a static, not a stack local: the
+// AHCI step's frame was 88 bytes from the guard page when this walk
+// held its 186-byte result on the stack (found live:
+// driver_stack_step faulted writing __stack_guard+0x58). The walk
+// is boot-time, IF=0, single-threaded — the static is the same
+// discipline the store below already carries.
+static mut OS_RELEASE_READ: [u8; OS_RELEASE_MAX] = [0; OS_RELEASE_MAX];
+static OS_RELEASE_LEN: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Store the vendor bytes (write-once; a second caller is refused).
+// SAFETY: called once per boot, at IF=0 in the driver stack, before
+// any domain that could read /etc exists; every later access reads.
+pub(crate) fn os_release_store(bytes: &[u8]) -> bool {
+    use core::sync::atomic::Ordering;
+    if bytes.is_empty() || bytes.len() > OS_RELEASE_MAX {
+        return false;
+    }
+    if OS_RELEASE_LEN
+        .compare_exchange(0, bytes.len(), Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false; // one registration, ever
+    }
+    // SAFETY: the sole write, before any reader exists (see above).
+    unsafe {
+        OS_RELEASE[..bytes.len()].copy_from_slice(bytes);
+    }
+    true
+}
+
+/// The vendor bytes, if a boot read them (None = no vendor layer).
+#[must_use]
+pub(crate) fn os_release_bytes() -> Option<&'static [u8]> {
+    use core::sync::atomic::Ordering;
+    let n = OS_RELEASE_LEN.load(Ordering::Acquire);
+    if n == 0 {
+        return None;
+    }
+    // SAFETY: written once at boot before this first read; read-only after.
+    Some(unsafe { &core::slice::from_raw_parts(core::ptr::addr_of!(OS_RELEASE) as *const u8, n) })
+}
 
 /// One-line names for the policy refusals (the markers stay honest).
 fn err_name(e: &aegis_os::ext2::Ext2Error) -> &'static str {
@@ -720,6 +926,18 @@ pub(crate) fn ext2_over_ahci(
             ],
         );
     }
+
+    // ── R10-C (ADR-0068): the VENDOR layer's /etc read ──
+    // /etc/os-release off the same filesystem: the bytes a COMPANY
+    // building atop AegisOS supplied with its image. Read here,
+    // stored once; kmain's product path installs them as the VFS's
+    // own /etc/os-release — the machine's upper construction is
+    // whatever the vendor shipped, never kernel-compiled identity.
+    if let Some(bytes) = etc_os_release_read(out, &load, base, &sb, itable, &root, &mut sec) {
+        if !os_release_store(&bytes) {
+            line(out, &["[ETC ] store refused the vendor bytes (already written?)"]);
+        }
+    }
 }
 
 // ── xHCI TRB machinery (item 12, second slice): event ring + the
@@ -1134,6 +1352,13 @@ pub(crate) fn ext2_over_ramdisk(out: &mut dyn FnMut(&str), disk_start: u64, disk
                 " bytes installed into the repo store",
             ],
         );
+    }
+    // R10-C (ADR-0068): the vendor /etc read, the ramdisk twin —
+    // the ISO lane's /etc/os-release ride the same store.
+    if let Some(bytes) = etc_os_release_read(out, &load, base, &sb, itable, &root, &mut sec) {
+        if !os_release_store(&bytes) {
+            line(out, &["[ETC ] store refused the vendor bytes (already written?)"]);
+        }
     }
     line(
         out,

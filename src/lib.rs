@@ -790,6 +790,32 @@ impl<const N: usize> Kernel<N> {
         Ok(())
     }
 
+    /// R10-C (ADR-0068): install a VENDOR file — the distro layer's
+    /// `/etc` content. A read-only, root-owned file whose BYTES came
+    /// from the boot DISK (the vendor's own image — see
+    /// `scripts/mkext2.py`'s `/etc/os-release`), never compiled into
+    /// the kernel: the identity of the machine's upper construction is
+    /// what the VENDOR supplied, mounted at boot. Supervisor API —
+    /// deliberately not a SysRequest (no ring-3 caller can mint an
+    /// `/etc` file). The bytes' length is bounded by the VFS's inline
+    /// data window (FILE_DATA_MAX) — a larger vendor file is a typed
+    /// refusal, never a silent truncate.
+    pub fn install_vendor_file(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), crate::vfs::VfsError> {
+        self.vfs.create_with_data(
+            crate::vfs::ROOT_REF,
+            crate::vfs::ROOT_REF,
+            path,
+            crate::vfs::Credentials { uid: 0, gid: 0 },
+            crate::vfs::Mode(0o644),
+            bytes,
+        )?;
+        Ok(())
+    }
+
     /// ADR-0022 D5: declare an executable's surface in init's policy
     /// table (supervisor API — never a child-held syscall).
     pub fn exec_policy_declare(

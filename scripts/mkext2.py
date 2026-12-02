@@ -10,6 +10,7 @@ pkg-mkrepo outputs — trust, the repo config, the signed index, and
 BOTH version-qualified packages — byte-exact reads of
 kernel-x86_64/blob/
 pkg-fixture/*): the kernel image stopped carrying package data."""
+import os
 import struct
 import zlib
 
@@ -79,17 +80,18 @@ FS = PART_FIRST * 512
 # Superblock at block 1 (byte 1024), for 1KiB blocks. K23 raised the
 # inode count 16 -> 24; P1-2's sixth and seventh fixture files (the
 # netcat and rust-hello packages) raised it to 26, E1-4's eighth file
-# (the libaegis package) to 27: /pkgsrc adds the
-# directory inode 14 plus eight file inodes 15-22; 27 * 128 B = 4
-# blocks (5-8), still clear of the
+# (the libaegis package) to 27, R10-C (ADR-0068) to 28: /pkgsrc
+# adds the directory inode 14 plus eight file inodes 15-22, the
+# vendor layer's /etc adds inode 23 (the dir) + 24 (os-release);
+# 28 * 128 B = 4 blocks (5-8), still clear of the
 # data at 20.
 sb = bytearray(1024)
-struct.pack_into('<I', sb, 0, 27)      # s_inodes_count
+struct.pack_into('<I', sb, 0, 28)      # s_inodes_count
 struct.pack_into('<I', sb, 4, 128)     # s_blocks_count
 struct.pack_into('<I', sb, 20, 1)      # s_first_data_block
 struct.pack_into('<I', sb, 24, 0)      # s_log_block_size (1KiB)
 struct.pack_into('<I', sb, 32, 128)    # s_blocks_per_group
-struct.pack_into('<I', sb, 40, 27)     # s_inodes_per_group
+struct.pack_into('<I', sb, 40, 28)     # s_inodes_per_group
 struct.pack_into('<H', sb, 56, 0xEF53) # s_magic
 struct.pack_into('<I', sb, 76, 1)      # s_rev_level (dynamic)
 struct.pack_into('<H', sb, 88, 128)    # s_inode_size
@@ -170,11 +172,46 @@ for b in range(pkg_dir_blk, cursor):
     bb[b >> 3] |= 1 << (b & 7)
 for ino in range(PKG_DIR_INO, PKG_DIR_INO + 1 + len(pkg_files)):
     ib[(ino - 1) >> 3] |= 1 << ((ino - 1) & 7)
+
+# ── R10-C (ADR-0068): the VENDOR layer's /etc ──
+# The distro-construction protocol's on-disk half: the COMPANY that
+# builds atop AegisOS puts its identity file here (mkext2's caller may
+# override the fields via env vars; the default fixture carries a
+# neutral vendor). The kernel reads it at boot and installs
+# /etc/os-release VERBATIM — the machine's upper construction is
+# whatever the vendor supplied, never kernel-compiled bytes.
+VENDOR_ID = os.environ.get('AEGIS_VENDOR_ID', 'aegis')
+VENDOR_NAME = os.environ.get('AEGIS_VENDOR_NAME', 'AegisOS Platform')
+VENDOR_PRETTY = os.environ.get('AEGIS_VENDOR_PRETTY', 'AegisOS Platform (vendor-supplied construction)')
+VENDOR_BUILD = os.environ.get('AEGIS_VENDOR_BUILD', '1')
+os_release = (
+    'ID=' + VENDOR_ID + '\n'
+    'NAME=' + VENDOR_NAME + '\n'
+    'PRETTY_NAME=' + VENDOR_PRETTY + '\n'
+    'VERSION=\"0.2.0\"\n'
+    'VERSION_ID=0.2.0\n'
+    'BUILD_ID=' + VENDOR_BUILD + '\n'
+    'HOME_URL=\"https://aegisos.example/\"\n'
+    'KERNEL=AegisOS\n'
+).encode()
+assert len(os_release) <= BS, 'os-release must fit one block'
+ETC_DIR_INO = 23
+OSREL_INO = 24
+etc_dir_blk = cursor          # the /etc directory's own block
+osrel_blk = cursor + 1         # os-release's data block
+cursor += 2
+assert cursor <= 128, '/etc must fit the filesystem'
+inode(ETC_DIR_INO, 0o040755, BS, [etc_dir_blk])
+inode(OSREL_INO, 0o100644, len(os_release), [osrel_blk])
+for b in range(etc_dir_blk, cursor):
+    bb[b >> 3] |= 1 << (b & 7)
+for ino in (ETC_DIR_INO, OSREL_INO):
+    ib[(ino - 1) >> 3] |= 1 << ((ino - 1) & 7)
 put(FS + 3*BS, bb)
 put(FS + 4*BS, ib)
 
-# Root dir block 20: ".", "..", "hello.txt", "hello", "pkgsrc" —
-# "hello" shrinks to its real record size so "pkgsrc" takes the tail.
+# Root dir block 20: ".", "..", "hello.txt", "hello", "pkgsrc",
+# "etc" (R10-C: the vendor layer's mount point).
 d = bytearray(BS)
 o = 0
 for name, ino, ftype in [(b'.', 2, 2), (b'..', 2, 2)]:
@@ -193,8 +230,15 @@ struct.pack_into('<IHBB', d, o, ino, rec, len(name), ftype)
 d[o+8:o+8+len(name)] = name
 o += rec
 name, ino, ftype = b'pkgsrc', PKG_DIR_INO, 2
-struct.pack_into('<IHBB', d, o, ino, BS - o, len(name), ftype)
+rec = (8 + len(name) + 3) & ~3
+struct.pack_into('<IHBB', d, o, ino, rec, len(name), ftype)
 d[o+8:o+8+len(name)] = name
+o += rec
+name, ino, ftype = b'etc', ETC_DIR_INO, 2
+rec = (8 + len(name) + 3) & ~3
+struct.pack_into('<IHBB', d, o, ino, rec, len(name), ftype)
+d[o+8:o+8+len(name)] = name
+o += rec
 put(FS + 20*BS, d)
 
 # The /pkgsrc directory block: ".", "..", then the seven files (the
@@ -224,9 +268,21 @@ for name, ino, data, first, nblk in pkg_files:
     for j in range(nblk):
         put(FS + (first + j)*BS, data[j*BS:(j+1)*BS])
 
+# The /etc directory block: ".", "..", "os-release".
+ed = bytearray(BS)
+o = 0
+for name, ino, ftype in [(b'.', ETC_DIR_INO, 2), (b'..', 2, 2),
+                         (b'os-release', OSREL_INO, 1)]:
+    rec = (8 + len(name) + 3) & ~3
+    struct.pack_into('<IHBB', ed, o, ino, rec, len(name), ftype)
+    ed[o+8:o+8+len(name)] = name
+    o += rec
+put(FS + etc_dir_blk*BS, ed)
+put(FS + osrel_blk*BS, os_release)
+
 open('target/sdisk0.img', 'wb').write(img)
 print(f"GPT-wrapped ext2 image: {TOTAL} sectors, partition 'aegis-root' "
       f"LBA {PART_FIRST}..={PART_LAST}, hello.txt = HELLO-AEGIS-EXT2, "
       f"hello = {len(hello_elf)}-byte gcc ELF in {len(hello_blocks)} blocks, "
-      f"/pkgsrc = {len(pkg_files)} repo-fixture files, {cursor - pkg_dir_blk - 1} data blocks "
-      f"(inodes 14-{13 + len(pkg_files) + 1})")
+      f"/pkgsrc = {len(pkg_files)} repo-fixture files, "
+      f"/etc/os-release = {len(os_release)} vendor bytes (ID={VENDOR_ID})")

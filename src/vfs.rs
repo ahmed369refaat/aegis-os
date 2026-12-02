@@ -790,6 +790,33 @@ impl Vfs {
         self.create_kind(root, cwd, path, creds, Mode(0o444), InodeKind::Proc(node))
     }
 
+    /// R10-C (ADR-0068): create a FILE node with its initial content
+    /// supplied inline — the vendor-file installer's primitive (the
+    /// `/etc` layer's bytes came from the boot disk, not the VFS's
+    /// own write path). Content beyond the inline window is the
+    /// typed `NoSpace` refusal, never a silent truncate. The mode is
+    /// the caller's (the vendor files install 0644).
+    pub fn create_with_data(
+        &mut self,
+        root: InodeRef,
+        cwd: InodeRef,
+        path: &str,
+        creds: Credentials,
+        mode: Mode,
+        bytes: &[u8],
+    ) -> Result<InodeRef, VfsError> {
+        if bytes.len() > FILE_DATA_MAX {
+            return Err(VfsError::NoSpace);
+        }
+        let r = self.create_kind(root, cwd, path, creds, mode, InodeKind::File)?;
+        if let Some(node) = self.inodes.get_mut(r.id as usize) {
+            let inode = node.as_mut().expect("create just made it");
+            inode.data[..bytes.len()].copy_from_slice(bytes);
+            inode.size = bytes.len();
+        }
+        Ok(r)
+    }
+
     /// The shared creator behind create/create_device/create_proc_node.
     fn create_kind(
         &mut self,
@@ -860,6 +887,65 @@ impl Vfs {
                 .and_then(|s| s.as_ref())
                 .map(|i| i.kind)
         })
+    }
+
+    /// R10-A (ADR-0066): the working directory's absolute path,
+    /// expressed RELATIVE TO `root` (the caller's chroot root — the
+    /// floor of the walk). '/' when `cwd == root`; every other cwd
+    /// rebuilds '/name/…' by climbing the parent chain, root last
+    /// checked. The hop budget is fixed (a corrupt parent cycle fails
+    /// closed with `NotFound`, never a spin); a name that does not
+    /// fit `out` answers `NameTooLong`. Pure VFS truth — the domain
+    /// layer owes no storage knowledge of its own.
+    pub fn path_from_root(
+        &self,
+        root: InodeRef,
+        cwd: InodeRef,
+        out: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        let root_id = self.live(root)?;
+        let cwd_id = self.live(cwd)?;
+        if out.is_empty() {
+            return Err(VfsError::NameTooLong);
+        }
+        if cwd_id == root_id {
+            out[0] = b'/';
+            return Ok(1);
+        }
+        // (name_len, name) pairs, cwd first, root last — a fixed
+        // 24-hop budget: deeper than any honest tree, short enough to
+        // be a compile-time stack cost, and a cycle dies as a typed
+        // refusal instead of a hang.
+        let mut chain: [(usize, [u8; NAME_MAX]); 24] = [(0, [0; NAME_MAX]); 24];
+        let mut n = 0usize;
+        let mut cur = cwd_id;
+        while cur != root_id && n < chain.len() {
+            let node = self.inode(cur)?;
+            if node.name_len > NAME_MAX {
+                return Err(VfsError::NameTooLong);
+            }
+            chain[n].0 = node.name_len;
+            chain[n].1[..node.name_len].copy_from_slice(&node.name[..node.name_len]);
+            n += 1;
+            cur = node.parent;
+        }
+        if cur != root_id {
+            // The chain never met the root: the cwd sits outside the
+            // jail the caller's own table claims — corrupt state is a
+            // refusal, not a printed guess.
+            return Err(VfsError::NotFound);
+        }
+        let mut w = 0usize;
+        for (len, name) in chain[..n].iter().rev() {
+            if w + 1 + *len > out.len() {
+                return Err(VfsError::NameTooLong);
+            }
+            out[w] = b'/';
+            w += 1;
+            out[w..w + *len].copy_from_slice(&name[..*len]);
+            w += *len;
+        }
+        Ok(w)
     }
 
     pub fn stat(
