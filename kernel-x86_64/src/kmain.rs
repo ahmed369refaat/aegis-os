@@ -6179,6 +6179,147 @@ fn product_runtime<const N: usize>(
             .expect("table push");
     }
     let table = table.reorder_topological().expect("the DAG settles");
+    // R12 (the user-trial round): the product's OWN boot tree. The
+    // proof walk builds /pub, /tmp, /dev, /proc, /bin, /etc before
+    // ring 3 ever runs (the BOOT_TREE supervisor below); the product
+    // fork skipped it, so a real console session started on an EMPTY
+    // root — `whoami`/`ps` lost /proc/self, `ls`/`cat`/`cd` lost
+    // /pub, and the operator's first minute was a wall of honest
+    // ENOENT refusals (found live in the recorded user trial). The
+    // product is a MACHINE, not a proof: it boots the same tree its
+    // services expect. Same supervisor pattern as the proof walk —
+    // a uid-0 domain prepares, then dies before PID 1 spawns.
+    const PRODUCT_TREE: [(&str, u16); 6] = [
+        ("/pub", 0o777),
+        ("/tmp", 0o777),
+        ("/dev", 0o755),
+        ("/proc", 0o755),
+        ("/bin", 0o755),
+        ("/etc", 0o755),
+    ];
+    let tree_ok = matches!(
+        k.create_domain_with(13, aegis_os::profile::service_profile(), 0, 0, 0),
+        Ok(())
+    ) && PRODUCT_TREE.iter().all(|&(path, m)| {
+        k.syscall(
+            13,
+            aegis_os::sys::SysRequest::Mkdir {
+                path,
+                mode: aegis_os::vfs::Mode(m),
+            },
+        )
+        .is_ok()
+    });
+    let _ = k.destroy_domain(13);
+    if tree_ok {
+        line(
+            &mut out,
+            &["[R4] product: boot tree up (/pub /tmp /dev /proc /bin /etc) — the console session's ground"],
+        );
+    } else {
+        line(
+            &mut out,
+            &["[R4] product: WARN: boot tree incomplete — the session may meet ENOENT"],
+        );
+    }
+    // The session fixture, the proof walk's own probe-and-reseed
+    // discipline (below): /pub/round-j.txt present and byte-exact,
+    // or re-seeded with the same 21 bytes round J writes, so a
+    // first-time operator's `cat` has something to read.
+    {
+        const FMSG: &[u8] = ROUND_J_MSG;
+        let probe = matches!(
+            k.create_domain_with(13, aegis_os::profile::service_profile(), 0, 0, 0),
+            Ok(())
+        );
+        let mut present: Option<usize> = None;
+        if probe {
+            present = 'probe: {
+                let Ok(aegis_os::sys::SysValue::Fd(fd)) = k.syscall(
+                    13,
+                    aegis_os::sys::SysRequest::Open {
+                        path: "/pub/round-j.txt",
+                        mode: aegis_os::vfs::Mode(0o644),
+                        create: false,
+                        read: true,
+                        write: false,
+                        truncate: false,
+                        excl: false,
+                    },
+                ) else {
+                    break 'probe None;
+                };
+                let mut buf = [0u8; 32];
+                let n = match k.syscall(13, aegis_os::sys::SysRequest::Read { fd, buf: &mut buf }) {
+                    Ok(aegis_os::sys::SysValue::Count(n)) => n,
+                    _ => {
+                        let _ = k.syscall(13, aegis_os::sys::SysRequest::Close { fd });
+                        break 'probe None;
+                    }
+                };
+                let _ = k.syscall(13, aegis_os::sys::SysRequest::Close { fd });
+                if n == FMSG.len() && &buf[..n] == FMSG {
+                    Some(n)
+                } else {
+                    None
+                }
+            };
+            if present.is_none() {
+                'reseed_prod: {
+                let Ok(aegis_os::sys::SysValue::Fd(fd)) = k.syscall(
+                    13,
+                    aegis_os::sys::SysRequest::Open {
+                        path: "/pub/round-j.txt",
+                        mode: aegis_os::vfs::Mode(0o644),
+                        create: true,
+                        read: false,
+                        write: true,
+                        truncate: true,
+                        excl: false,
+                    },
+                ) else {
+                    let _ = k.destroy_domain(13);
+                    break 'reseed_prod;
+                };
+                let _ = k.syscall(13, aegis_os::sys::SysRequest::Write { fd, bytes: FMSG });
+                let _ = k.syscall(13, aegis_os::sys::SysRequest::Close { fd });
+                }
+            }
+        }
+        let _ = k.destroy_domain(13);
+        match present {
+            Some(n) => {
+                let mut b = [0u8; 20];
+                line(
+                    &mut out,
+                    &[
+                        "[R4] product: session fixture /pub/round-j.txt present (",
+                        strutil::dec(n as u64, &mut b),
+                        " bytes)",
+                    ],
+                );
+            }
+            None => {
+                let mut b = [0u8; 20];
+                line(
+                    &mut out,
+                    &[
+                        "[R4] product: session fixture /pub/round-j.txt re-seeded (",
+                        strutil::dec(FMSG.len() as u64, &mut b),
+                        " bytes)",
+                    ],
+                );
+            }
+        }
+    }
+    // devfs + procfs — the same supervisor installs the proof walk
+    // makes (no ring-3 caller can mint a device or a proc node).
+    k.install_device("/dev/null", aegis_os::vfs::DevKind::Null)
+        .unwrap();
+    k.install_device("/dev/zero", aegis_os::vfs::DevKind::Zero)
+        .unwrap();
+    k.install_proc_node("/proc/self", aegis_os::vfs::ProcNode::Status)
+        .unwrap();
     // R10-C (ADR-0068): the VENDOR layer's /etc — the distro-construction
     // protocol's mount. If the boot's ext2 read found /etc/os-release on
     // the disk (the vendor's own image carries it), the bytes install
@@ -6213,6 +6354,20 @@ fn product_runtime<const N: usize>(
             &["[ETC ] no vendor /etc on this disk — the plain kernel image"],
         );
     }
+    // The shell's exec surface — the SAME declaration the proof walk
+    // makes before init forks (the `exec_policy_declare` at the M3
+    // probe's head). Without it an unlisted image takes the
+    // app-default surface and the session's own commands (mkdir,
+    // getcwd, chdir, stat, ...) answer -EPERM at the mask — exactly
+    // what the recorded user trial showed live (nr=16 mkdir,
+    // nr=41 getcwd denied). Declared: the service surface the shell
+    // actually speaks, monitoring None (a surface declaration is not
+    // a monitoring decision).
+    let _ = k.exec_policy_declare(
+        aegis_os::proc::image_id(crate::exec_registry::EXEC_SH_ELF),
+        &aegis_os::profile::service_profile().syscalls,
+        None,
+    );
     // R8 (the product GUI): arm the text console BEFORE PID 1 spawns,
     // so every line of the session (the supervisor's own marker, the
     // shell's echo, the answers) mirrors to the window from the very
