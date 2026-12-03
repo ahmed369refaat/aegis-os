@@ -6266,23 +6266,23 @@ fn product_runtime<const N: usize>(
             };
             if present.is_none() {
                 'reseed_prod: {
-                let Ok(aegis_os::sys::SysValue::Fd(fd)) = k.syscall(
-                    13,
-                    aegis_os::sys::SysRequest::Open {
-                        path: "/pub/round-j.txt",
-                        mode: aegis_os::vfs::Mode(0o644),
-                        create: true,
-                        read: false,
-                        write: true,
-                        truncate: true,
-                        excl: false,
-                    },
-                ) else {
-                    let _ = k.destroy_domain(13);
-                    break 'reseed_prod;
-                };
-                let _ = k.syscall(13, aegis_os::sys::SysRequest::Write { fd, bytes: FMSG });
-                let _ = k.syscall(13, aegis_os::sys::SysRequest::Close { fd });
+                    let Ok(aegis_os::sys::SysValue::Fd(fd)) = k.syscall(
+                        13,
+                        aegis_os::sys::SysRequest::Open {
+                            path: "/pub/round-j.txt",
+                            mode: aegis_os::vfs::Mode(0o644),
+                            create: true,
+                            read: false,
+                            write: true,
+                            truncate: true,
+                            excl: false,
+                        },
+                    ) else {
+                        let _ = k.destroy_domain(13);
+                        break 'reseed_prod;
+                    };
+                    let _ = k.syscall(13, aegis_os::sys::SysRequest::Write { fd, bytes: FMSG });
+                    let _ = k.syscall(13, aegis_os::sys::SysRequest::Close { fd });
                 }
             }
         }

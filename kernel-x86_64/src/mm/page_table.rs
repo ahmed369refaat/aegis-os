@@ -847,6 +847,110 @@ impl PageTables {
         }
         Ok(region)
     }
+
+    /// P2 (the kernel-write writability fix), the PURE half: make the
+    /// page at `va` writable for a KERNEL copy-out, or report exactly
+    /// why not. Every dependency is a parameter — the share table, the
+    /// frame source (the fresh CoW copy comes from it), the policy
+    /// space — so host tests drive it with the same `TestSource` slab
+    /// every other table test uses. The boot wrapper in
+    /// `mm::shares::ensure_page_writable` supplies the globals and
+    /// performs the TLB flush; this method never touches them, and it
+    /// is compiled for tests too (unlike the `shares` module it used
+    /// to live behind).
+    ///
+    /// The decision is `cow_decision`'s truth table verbatim (one
+    /// policy, two entry paths): a writable leaf needs nothing; the
+    /// fork-demoted shared leaf is either re-promoted in place (the
+    /// last holder) or copied privately (refs > 1) with the old share
+    /// released; a read-only REGION (RX/RO mapping), an absent page, or
+    /// a kernel-half address is refused with the PTE untouched.
+    pub fn ensure_page_writable_for(
+        &mut self,
+        space: &AddressSpace,
+        shares: &mut aegis_os::frame_share::FrameShares<{ crate::frames::KERNEL_POOL_FRAMES }>,
+        src: &mut dyn FrameSource,
+        va: u64,
+    ) -> EnsureWritable {
+        use crate::mm::pte::{PTE_P, PTE_U, PTE_W};
+
+        // Only user-half pages are the syscall paths' business.
+        if va >= USER_LIMIT {
+            return EnsureWritable::Refused;
+        }
+        let Some(leaf) = self.pte_of(va) else {
+            return EnsureWritable::Refused;
+        };
+        if leaf & PTE_W != 0 {
+            return EnsureWritable::AlreadyWritable;
+        }
+        let pa = leaf & ADDR_MASK;
+        let region_writable = space
+            .regions()
+            .find(|r| {
+                let base = r.base as u64;
+                va >= base && va < base + r.len as u64
+            })
+            .is_some_and(|r| r.flags.0 & MemFlags::WRITE.0 != 0);
+        let refs = shares.refs(pa);
+        match aegis_os::frame_share::cow_decision(
+            leaf & PTE_P != 0,
+            leaf & PTE_W != 0,
+            leaf & PTE_U != 0,
+            region_writable,
+            refs,
+            true, // this IS a write: the kernel's copy
+        ) {
+            aegis_os::frame_share::CowDecision::NotCow => EnsureWritable::Refused,
+            aegis_os::frame_share::CowDecision::Promote => {
+                if !self.replace_leaf(va, pa, true) {
+                    return EnsureWritable::Refused;
+                }
+                EnsureWritable::Promoted
+            }
+            aegis_os::frame_share::CowDecision::Copy => {
+                let Ok(fresh) = src.alloc_frame() else {
+                    // Pool exhausted: nothing has been applied — the
+                    // leaf, the share table and the pool are exactly
+                    // as they were (the refusal is EFAULT-class).
+                    return EnsureWritable::Refused;
+                };
+                memops::scrub_frame(fresh);
+                let mut off = 0u64;
+                while off < PAGE {
+                    let word = memops::read_u64(pa + off);
+                    memops::write_u64(fresh + off, word);
+                    off += 8;
+                }
+                if !self.replace_leaf(va, fresh, true) {
+                    // Never leave a private frame stranded: the pool
+                    // scrubs it on free.
+                    let _ = src.free_frame(fresh);
+                    return EnsureWritable::Refused;
+                }
+                let _ = shares.release(pa);
+                EnsureWritable::Copied
+            }
+        }
+    }
+}
+
+/// P2: what `ensure_page_writable_for` did with the page — the boot
+/// wrapper maps `Refused` to `false` and the rest to `true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnsureWritable {
+    /// Already writable: nothing was touched.
+    AlreadyWritable,
+    /// Re-promoted in place: refs hit one, the demote outlived its
+    /// reason, the leaf is RW at the same frame.
+    Promoted,
+    /// Privately copied: a fresh frame now backs `va`, the old share
+    /// is released, the parent keeps the original.
+    Copied,
+    /// Not ours to make writable (RO/RX region, absent page, kernel
+    /// half, or the copy could not be served) — the PTE and every
+    /// table are exactly as they were.
+    Refused,
 }
 
 #[cfg(test)]
@@ -1203,5 +1307,232 @@ mod tests {
                 "child table has a phantom entry at {probe:#x}"
             );
         }
+    }
+    /// P2 test kit: a parent with one RW page at BASE, forked — the
+    /// exact shape every `ensure_page_writable_for` case starts from.
+    /// The shares geometry is anchored the way the fork-garbage test
+    /// anchors it: aligned down over the whole source slab, so
+    /// acquire/release hit the same window on the host.
+    fn forked_parent_with_rw_page(
+        n: usize,
+    ) -> (
+        PageTables,
+        AddressSpace,
+        PageTables,
+        TestSource,
+        aegis_os::frame_share::FrameShares<{ crate::frames::KERNEL_POOL_FRAMES }>,
+    ) {
+        let mut src = TestSource::new(n);
+        let mut parent = PageTables::new(&mut src).unwrap();
+        let mut space = AddressSpace::new(8);
+        parent
+            .map_region(&mut space, BASE, PAGE_SIZE, rw(), &mut src)
+            .unwrap();
+        let data_pa = parent.translate(BASE).unwrap();
+        let slab_base = data_pa & !((n as u64 - 1) * 4096);
+        let mut shares =
+            aegis_os::frame_share::FrameShares::<{ crate::frames::KERNEL_POOL_FRAMES }>::new(
+                slab_base, 4096,
+            );
+        let child = parent.clone_for_fork(&mut src, &mut shares, 1).unwrap();
+        (parent, space, child, src, shares)
+    }
+
+    /// The live refcount for the frame backing `va` in `t`'s mapping.
+    fn refs_of(
+        t: &PageTables,
+        shares: &aegis_os::frame_share::FrameShares<{ crate::frames::KERNEL_POOL_FRAMES }>,
+        va: u64,
+    ) -> Option<u32> {
+        shares.refs(t.translate(va).unwrap())
+    }
+
+    /// The parent's AddressSpace twin for the CHILD (the child needs a
+    /// writable-region policy verdict of its own: fork copies tables,
+    /// not the lib's AddressSpace — the caller owns that bookkeeping).
+    fn child_space() -> AddressSpace {
+        let mut sp = AddressSpace::new(8);
+        sp.map(BASE as usize, PAGE_SIZE, MemFlags::READ | MemFlags::WRITE)
+            .unwrap();
+        sp
+    }
+
+    /// A frame source that NEVER hands out a frame — the exhaustion
+    /// shape (the pool is dry).
+    struct DrySource;
+
+    impl FrameSource for DrySource {
+        fn alloc_frame(&mut self) -> Result<u64, MapError> {
+            Err(MapError::Pool(crate::frames::FrameError::NotInPool(0)))
+        }
+        fn free_frame(&mut self, _pa: u64) -> Result<(), MapError> {
+            Ok(())
+        }
+    }
+
+    /// P2: the fork-demoted shared page is COPIED — data preserved
+    /// byte-for-byte (first and last words), the parent isolated (same
+    /// frame, still RO), and the old share released (refs 2 -> 1).
+    #[test]
+    fn ensure_writable_copies_shared_page_and_isolates_parent() {
+        let (mut parent, _pspace, mut child, mut src, mut shares) = forked_parent_with_rw_page(16);
+
+        // Known content through the parent's frame (the copy's source
+        // bytes — the fault path reads them the same way).
+        let parent_pa = parent.translate(BASE).unwrap();
+        memops::write_u64(parent_pa, 0xA1B2_C3D4_E5F6_0718);
+        memops::write_u64(parent_pa + 4088, 0x_CAFE_0000_0000_BABE);
+
+        assert_eq!(refs_of(&child, &shares, BASE), Some(2));
+
+        let verdict = child.ensure_page_writable_for(&child_space(), &mut shares, &mut src, BASE);
+        assert_eq!(verdict, EnsureWritable::Copied);
+
+        // The child now has its OWN writable frame carrying the
+        // parent's bytes word-for-word.
+        let after = child.pte_of(BASE).unwrap();
+        assert!(after & pte::PTE_W != 0, "the copy is writable");
+        let child_pa = after & ADDR_MASK;
+        assert_ne!(child_pa, parent_pa, "the copy is a fresh frame");
+        assert_eq!(memops::read_u64(child_pa), 0xA1B2_C3D4_E5F6_0718);
+        assert_eq!(memops::read_u64(child_pa + 4088), 0x_CAFE_0000_0000_BABE);
+
+        // Parent isolated: its leaf still points at the original
+        // frame and stays demoted.
+        let p = parent.pte_of(BASE).unwrap();
+        assert_eq!(p & ADDR_MASK, parent_pa);
+        assert_eq!(p & pte::PTE_W, 0, "the parent stays demoted");
+
+        // The old share is released.
+        assert_eq!(refs_of(&parent, &shares, BASE), Some(1));
+    }
+
+    /// P2: the sole owner of a demoted leaf is PROMOTED in place —
+    /// same frame, no copy, no fresh allocation; only the W bit moves.
+    #[test]
+    fn ensure_writable_promotes_sole_owner_in_place() {
+        let (_parent, _pspace, mut child, mut src, mut shares) = forked_parent_with_rw_page(16);
+
+        // Drop the OTHER holder's reference first (the parent's side):
+        // the child is now the sole holder of a still-demoted leaf.
+        // release() at refs==2 answers Ok(false) — the entry STAYS at
+        // one for the last holder's Promote (the orphaned tier).
+        let pa = child.translate(BASE).unwrap();
+        let last = shares.release(pa).unwrap();
+        assert!(!last, "refs 2 -> 1 keeps the entry, not frees it");
+        assert_eq!(refs_of(&child, &shares, BASE), Some(1));
+
+        let live = src.available();
+        let verdict = child.ensure_page_writable_for(&child_space(), &mut shares, &mut src, BASE);
+        assert_eq!(verdict, EnsureWritable::Promoted);
+
+        // In place: the SAME physical frame, now writable; the source
+        // never handed out anything.
+        let after = child.pte_of(BASE).unwrap();
+        assert_eq!(after & ADDR_MASK, pa, "promoted in place, no copy");
+        assert!(after & pte::PTE_W != 0);
+        assert_eq!(src.available(), live, "no frame was allocated");
+    }
+
+    /// P2: RO and RX regions are REFUSED with the PTE untouched — a
+    /// read-only REGION is not the fork demote; making it writable
+    /// would be a real W^X violation, not a CoW break.
+    #[test]
+    fn ensure_writable_refuses_ro_and_rx_regions_untouched() {
+        let mut src = TestSource::new(16);
+        let mut tables = PageTables::new(&mut src).unwrap();
+
+        // An RO region (READ only).
+        let mut ro_space = AddressSpace::new(8);
+        tables
+            .map_region(&mut ro_space, BASE, PAGE_SIZE, MemFlags::READ, &mut src)
+            .unwrap();
+        let pte_before = tables.pte_of(BASE).unwrap();
+        let mut shares =
+            aegis_os::frame_share::FrameShares::<{ crate::frames::KERNEL_POOL_FRAMES }>::new(
+                0, 4096,
+            );
+        assert_eq!(
+            tables.ensure_page_writable_for(&ro_space, &mut shares, &mut src, BASE),
+            EnsureWritable::Refused
+        );
+        assert_eq!(
+            tables.pte_of(BASE).unwrap(),
+            pte_before,
+            "the RO PTE is untouched"
+        );
+
+        // An RX region (READ+EXEC — the W^X enemy of the same rule).
+        let mut tables2 = PageTables::new(&mut src).unwrap();
+        let mut rx_space = AddressSpace::new(8);
+        tables2
+            .map_region(
+                &mut rx_space,
+                BASE,
+                PAGE_SIZE,
+                MemFlags::READ | MemFlags::EXEC,
+                &mut src,
+            )
+            .unwrap();
+        let pte_before2 = tables2.pte_of(BASE).unwrap();
+        assert_eq!(
+            tables2.ensure_page_writable_for(&rx_space, &mut shares, &mut src, BASE),
+            EnsureWritable::Refused
+        );
+        assert_eq!(
+            tables2.pte_of(BASE).unwrap(),
+            pte_before2,
+            "the RX PTE is untouched"
+        );
+    }
+
+    /// P2: an unmapped address and a kernel-half address are refused —
+    /// neither is the syscall paths' business.
+    #[test]
+    fn ensure_writable_refuses_unmapped_and_kernel_half() {
+        let (_parent, pspace, mut child, mut src, mut shares) = forked_parent_with_rw_page(16);
+
+        // Unmapped: inside the user half, no PTE (the guard gap).
+        assert_eq!(
+            child.ensure_page_writable_for(&pspace, &mut shares, &mut src, BASE + PAGE),
+            EnsureWritable::Refused
+        );
+
+        // Kernel half: above USER_LIMIT, refused before any walk.
+        assert_eq!(
+            child.ensure_page_writable_for(&pspace, &mut shares, &mut src, USER_LIMIT),
+            EnsureWritable::Refused
+        );
+    }
+
+    /// P2: pool exhaustion leaves NOTHING half-applied — the leaf, the
+    /// share table and the source are exactly as they were (the
+    /// refusal is EFAULT-class, never a stranded state).
+    #[test]
+    fn ensure_writable_pool_exhaustion_leaves_no_half_applied_state() {
+        let (parent, _pspace, mut child, mut shares) = {
+            let (parent, pspace, child, mut src, mut shares) = forked_parent_with_rw_page(16);
+            // Keep the source alive through the fork; the DrySource
+            // replaces it for the break itself.
+            let _ = &mut src;
+            (parent, pspace, child, shares)
+        };
+
+        let pte_before = child.pte_of(BASE).unwrap();
+        let refs_before = refs_of(&child, &shares, BASE);
+        assert_eq!(refs_before, Some(2));
+
+        let mut dry = DrySource;
+        assert_eq!(
+            child.ensure_page_writable_for(&child_space(), &mut shares, &mut dry, BASE),
+            EnsureWritable::Refused
+        );
+
+        // Nothing moved: the PTE is the demoted original, the share
+        // still counts both holders.
+        assert_eq!(child.pte_of(BASE).unwrap(), pte_before);
+        assert_eq!(refs_of(&child, &shares, BASE), Some(2));
+        let p = parent.pte_of(BASE).unwrap();
+        assert_eq!(p & pte::PTE_W, 0, "parent untouched");
     }
 }

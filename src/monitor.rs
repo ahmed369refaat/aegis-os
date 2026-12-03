@@ -15,9 +15,30 @@
 //!   quarantine threshold, or immediately at the instant threshold
 //!   (near-max multi-signal misbehavior).
 //!
-//! Anti-flap: streaks only reset on a *quiet* window (below the tighten
-//! threshold); a single spiky window never escalates. The *reported* score
-//! decays gradually so telemetry does not cliff-drop.
+//! Anti-flap, the LEAKY ACCUMULATOR form: each tier keeps a counter
+//! that gains +2 per window at/above the tier threshold, loses -1 per
+//! quiet window (below the tighten threshold), is capped at
+//! `hysteresis * 2`, and fires exactly at the cap. The trade-off this
+//! buys and its residual limit, stated honestly:
+//!
+//! - A single spike (+2, capped at 2 < 4) never escalates.
+//! - `hysteresis` consecutive hot windows hit the cap exactly (+2
+//!   each, fire on the `hysteresis`th) — identical to the old streaks.
+//! - An abuser pacing one quiet window between each abusive one nets
+//!   +1 per pair (+2 then -1) and IS escalated within a few cycles —
+//!   the exact evasion the old reset-on-quiet streaks let through
+//!   forever.
+//! - ONE hot window followed by two quiet windows is fully forgotten
+//!   (+2 then -1 -1 = 0): a one-off with a normal tail stays normal.
+//! - A tier releases on the first quiet window after the abuse stops
+//!   (the accumulator falls off the cap immediately).
+//! - Residual limit: a 1-hot-in-3 pulse (+2 -1 -1 = net 0 per cycle)
+//!   still evades — the leak is tuned to catch 1-in-2 pacing, not
+//!   1-in-3 smearing; slower abuse is the telemetry reviewer's
+//!   business, not the automated tiers.
+//!
+//! The *reported* score decays gradually so telemetry does not
+//! cliff-drop.
 
 use crate::syscall::{SyscallMask, SYSCALL_COUNT};
 
@@ -147,9 +168,22 @@ const MIN_QUARANTINE_THRESHOLD: u8 = 15;
 #[derive(Debug, Clone, Copy, Default)]
 struct MonState {
     last_score: u8,
-    tighten_streak: u8,
-    quarantine_streak: u8,
+    /// Leak accumulators (see the module docs): +2 per hot window,
+    /// -1 per quiet window, capped at `2 * hysteresis`, firing at the
+    /// cap. Two independent counters — one per tier.
+    tighten_heat: u8,
+    quarantine_heat: u8,
     quarantined: bool,
+}
+
+/// The leaky accumulator step: +2 on a hot window, -1 on a quiet one,
+/// saturating at `[0, cap]`. Pure — the host tests pin every rule.
+fn leak_step(heat: u8, hot: bool, cap: u8) -> u8 {
+    if hot {
+        (heat.saturating_add(2)).min(cap)
+    } else {
+        heat.saturating_sub(1)
+    }
 }
 
 pub struct BehaviorMonitor {
@@ -250,6 +284,13 @@ impl BehaviorMonitor {
         (t, q)
     }
 
+    /// The firing caps of the two tiers: `2 * hysteresis` each (the
+    /// accumulator form's signature — see the module docs).
+    fn tier_caps(&self) -> (u8, u8) {
+        let cap = self.config.hysteresis.saturating_mul(2);
+        (cap, cap)
+    }
+
     /// Score a window and decide the graduated response.
     pub fn evaluate(
         &mut self,
@@ -295,6 +336,7 @@ impl BehaviorMonitor {
         // Thresholds first: `effective_thresholds` borrows all of `self`,
         // so it must run before the per-slot mutable borrow below.
         let (t_eff, q_eff) = self.effective_thresholds(sensitivity);
+        let caps = self.tier_caps();
         let (_, st) = self.states[idx].as_mut().expect("state ensured above");
 
         if st.quarantined {
@@ -305,21 +347,22 @@ impl BehaviorMonitor {
                 response: Response::Quarantine,
             };
         }
-        // Streaks are independent and only reset on a quiet window.
-        if raw >= q_eff {
-            st.quarantine_streak = st.quarantine_streak.saturating_add(1);
-        }
-        if raw >= t_eff {
-            st.tighten_streak = st.tighten_streak.saturating_add(1);
-        } else {
-            st.tighten_streak = 0;
-            st.quarantine_streak = 0;
-        }
+        // The leaky accumulators (module docs): each tier heats +2 per
+        // hot window, cools -1 per quiet one, capped at 2*hysteresis,
+        // firing exactly AT the cap — so consecutive hot windows
+        // escalate as the streaks did, a pacing abuser still crosses
+        // the cap (+2/-1 = net +1 per pair), one hot + two quiet is
+        // fully forgotten, and a tier releases on the first quiet
+        // window after the abuse stops.
+        let hot_q = raw >= q_eff;
+        let hot_t = raw >= t_eff;
+        st.quarantine_heat = leak_step(st.quarantine_heat, hot_q, caps.1);
+        st.tighten_heat = leak_step(st.tighten_heat, hot_t, caps.0);
 
-        let response = if st.quarantine_streak >= self.config.hysteresis {
+        let response = if st.quarantine_heat >= caps.1 {
             st.quarantined = true;
             Response::Quarantine
-        } else if st.tighten_streak >= self.config.hysteresis {
+        } else if st.tighten_heat >= caps.0 {
             Response::Tighten
         } else {
             Response::Log
@@ -556,17 +599,117 @@ mod tests {
         }
     }
 
+    /// The leaky-accumulator rules (P2). The three inputs that
+    /// matter for a graded abuser, each pinned on its own:
+    ///
+    /// - `bad`    — score 80: above quarantine (75), a real abuser.
+    /// - `mid`    — score 55: above tighten (45) only.
+    /// - quiet    — score 0.
+    fn bad80() -> DomainStats {
+        stats(2, 2, 5, 4, &[SYS_NET_SEND, SYS_SPAWN])
+    }
+    fn mid55() -> DomainStats {
+        stats(2, 2, 5, 0, &[SYS_NET_SEND, SYS_SPAWN, SYS_MMAP, SYS_WRITE])
+    }
+    fn quiet() -> DomainStats {
+        DomainStats::default()
+    }
+
+    /// Rule 1: a single spike NEVER escalates — one bad window logs,
+    /// and the next clean window leaves the domain logged and clean.
     #[test]
-    fn quiet_then_flap_does_not_escalate_endlessly() {
-        // Alternating bad/quiet windows: each quiet window resets streaks,
-        // so the domain is logged but never escalated. (Human-review path.)
+    fn leaky_single_spike_never_escalates() {
         let mut m = BehaviorMonitor::default();
-        let bad = stats(2, 2, 5, 4, &[SYS_NET_SEND, SYS_SPAWN]);
-        for _ in 0..6 {
-            m.evaluate(1, &bad, &SyscallMask::NONE, 0);
-            let v = m.evaluate(1, &DomainStats::default(), &allowed_all(), 0);
-            assert_eq!(v.response, Response::Log);
+        assert_eq!(
+            m.evaluate(1, &bad80(), &SyscallMask::NONE, 0).response,
+            Response::Log
+        );
+        let v = m.evaluate(1, &quiet(), &allowed_all(), 0);
+        assert_eq!(v.response, Response::Log);
+    }
+
+    /// Rule 2: `hysteresis` consecutive hot windows escalate EXACTLY
+    /// as before — two 80-score windows quarantine on the second.
+    #[test]
+    fn leaky_consecutive_hot_windows_escalate_as_before() {
+        let mut m = BehaviorMonitor::default();
+        assert_eq!(
+            m.evaluate(1, &bad80(), &SyscallMask::NONE, 0).response,
+            Response::Log
+        );
+        assert_eq!(
+            m.evaluate(1, &bad80(), &SyscallMask::NONE, 0).response,
+            Response::Quarantine
+        );
+    }
+
+    /// Rule 3: hot/quiet ALTERNATION is escalated within a few
+    /// cycles — an abuser pacing one quiet window between each
+    /// abusive one still accumulates (+2 hot, -1 quiet = net +1 per
+    /// pair) and must be caught by the cap. This is the rule the old
+    /// streaks could never satisfy (the pinned regression they
+    /// failed: every quiet window zeroed the streaks, so a flapping
+    /// abuser was NEVER escalated).
+    #[test]
+    fn leaky_hot_quiet_alternation_is_escalated_within_cycles() {
+        let mut m = BehaviorMonitor::default();
+        // Alternating pairs: 4 pairs should cross the cap
+        // (2*hysteresis = 4) on the quarantine accumulator.
+        let mut saw_quarantine = false;
+        for pair in 0..8 {
+            let _ = m.evaluate(1, &bad80(), &SyscallMask::NONE, 0);
+            let v = m.evaluate(1, &quiet(), &allowed_all(), 0);
+            if pair > 0 && v.response != Response::Log {
+                saw_quarantine = true;
+            }
         }
+        assert!(
+            saw_quarantine,
+            "a pacing abuser must be escalated within a few cycles"
+        );
+    }
+
+    /// Rule 4: ONE hot window followed by TWO quiet windows is
+    /// forgotten — +2 then -1 -1 = 0: nothing persists, and the next
+    /// hot window starts from zero again (still below the cap).
+    #[test]
+    fn leaky_one_hot_two_quiet_is_forgotten_forever() {
+        let mut m = BehaviorMonitor::default();
+        let _ = m.evaluate(1, &bad80(), &SyscallMask::NONE, 0);
+        let _ = m.evaluate(1, &quiet(), &allowed_all(), 0);
+        let _ = m.evaluate(1, &quiet(), &allowed_all(), 0);
+        // Forgotten: a fresh single hot window still only logs.
+        assert_eq!(
+            m.evaluate(1, &bad80(), &SyscallMask::NONE, 0).response,
+            Response::Log
+        );
+        // And a second consecutive hot window escalates from the
+        // accumulator's current value, not from a phantom streak.
+        assert_eq!(
+            m.evaluate(1, &bad80(), &SyscallMask::NONE, 0).response,
+            Response::Quarantine
+        );
+    }
+
+    /// Rule 5: a TIER RELEASES on the first quiet window after the
+    /// abuse stops — Tighten is not sticky once the accumulator is
+    /// below its tier's cap and the score is quiet. (Quarantine stays
+    /// sticky: only an admin reset revokes it, exactly as before.)
+    #[test]
+    fn leaky_tier_releases_on_first_quiet_after_abuse_stops() {
+        let mut m = BehaviorMonitor::default();
+        // Two 55s: Tighten fires (rule 2's twin at the lower tier).
+        let _ = m.evaluate(1, &mid55(), &SyscallMask::NONE, 0);
+        assert_eq!(
+            m.evaluate(1, &mid55(), &SyscallMask::NONE, 0).response,
+            Response::Tighten
+        );
+        // The abuse stops: the very next quiet window must NOT
+        // answer Tighten anymore (a released tier, not a sticky one).
+        assert_eq!(
+            m.evaluate(1, &quiet(), &allowed_all(), 0).response,
+            Response::Log
+        );
     }
 
     #[test]

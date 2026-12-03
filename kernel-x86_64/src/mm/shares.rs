@@ -33,7 +33,15 @@ pub fn note_cow_copy() {
 /// routine (the fault classifier would bill it to the kernel and
 /// halt the machine, ADR-0007).
 ///
-/// Three answers:
+/// The decision itself is `PageTables::ensure_page_writable_for` —
+/// the PURE method that takes every dependency as a parameter and
+/// is host-tested (the seven-case suite in `mm/page_table.rs`:
+/// copy-isolate-release, promote-in-place, RO/RX refusal with the
+/// PTE untouched, unmapped/kernel-half refusal, exhaustion with no
+/// half-applied state). This wrapper supplies the two globals the
+/// pure method refuses to touch (the share table, the pool source)
+/// and performs the TLB flush the host cannot.
+///
 /// * `true` — writable now (it always was, or the CoW break served
 ///   it: the demoted fork-shared page whose region is writable gets
 ///   the private copy and the RW repoint, exactly the fault path's
@@ -41,82 +49,38 @@ pub fn note_cow_copy() {
 ///   raises the CPL3 fault that would trigger it).
 /// * `false` — not a writable page (RX/read-only mapping): the
 ///   caller answers EFAULT. Nothing was written.
-///
-/// The CoW break is the SAME machinery the CPL3 fault path runs
-/// (`cow_decision`'s truth table over the leaf, the region flags and
-/// the refcount); this is the fault path's fix lifted into a callable
-/// form, not a second policy.
 pub fn ensure_page_writable(run: &mut crate::sched::context::UserRun, va: u64) -> bool {
-    use crate::mm::pte::{self, PTE_P, PTE_U, PTE_W};
-    use crate::mm::ADDR_MASK;
-    use aegis_os::frame_share::{cow_decision, CowDecision};
-    use aegis_os::memory::MemFlags;
-
-    // Only user-half pages are the syscall paths' business.
-    if va >= pte::USER_LIMIT {
-        return false;
-    }
-    let Some(leaf) = run.tables.pte_of(va) else {
+    let pool = context::pool_mut();
+    let kernel = context::kernel_mut();
+    let (Some(pool), Some(k)) = (pool, kernel) else {
+        // No installed globals (a host test or a pre-kmain context):
+        // nothing can be served, refuse — never guess.
         return false;
     };
-    // Already writable: nothing to do.
-    if leaf & PTE_W != 0 {
-        return true;
-    }
-    let pa = leaf & ADDR_MASK;
-    let region_writable = run
-        .space
-        .regions()
-        .find(|r| {
-            let base = r.base as u64;
-            va >= base && va < base + r.len as u64
-        })
-        .is_some_and(|r| r.flags.0 & MemFlags::WRITE.0 != 0);
-    let refs = context::shares_mut().refs(pa);
-    match cow_decision(
-        leaf & PTE_P != 0,
-        leaf & PTE_W != 0,
-        leaf & PTE_U != 0,
-        region_writable,
-        refs,
-        true, // this IS a write: the kernel's copy
+    let verdict = run.tables.ensure_page_writable_for(
+        &run.space,
+        context::shares_mut(),
+        &mut crate::mm::page_table::PoolSource {
+            pool,
+            buddy: &mut k.frames,
+            owner: run.domain,
+        },
+        va,
+    );
+    if matches!(
+        verdict,
+        crate::mm::page_table::EnsureWritable::Promoted
+            | crate::mm::page_table::EnsureWritable::Copied
     ) {
-        CowDecision::NotCow => false,
-        CowDecision::Promote => {
-            if !run.tables.replace_leaf(va, pa, true) {
-                return false;
-            }
-            #[cfg(not(test))]
-            pte::flush_tlb_page(va);
-            note_cow_copy();
-            true
-        }
-        CowDecision::Copy => {
-            let (Some(pool), Some(k)) = (context::pool_mut(), context::kernel_mut()) else {
-                return false;
-            };
-            let Ok(fresh) = pool.alloc_for(&mut k.frames, run.domain) else {
-                // Same honesty as the fault path's OOM marker: the
-                // copy cannot be served; EFAULT-class refusal.
-                return false;
-            };
-            let mut off = 0u64;
-            while off < pte::PAGE_SIZE_U64 {
-                let word = crate::memops::read_u64(pa + off);
-                crate::memops::write_u64(fresh + off, word);
-                off += 8;
-            }
-            if !run.tables.replace_leaf(va, fresh, true) {
-                // Never leave a private frame stranded.
-                let _ = pool.free(&mut k.frames, fresh, run.domain);
-                return false;
-            }
-            let _ = context::shares_mut().release(pa);
-            #[cfg(not(test))]
-            pte::flush_tlb_page(va);
-            note_cow_copy();
-            true
-        }
+        #[cfg(not(test))]
+        crate::mm::pte::flush_tlb_page(va);
+        note_cow_copy();
+        true
+    } else {
+        matches!(
+            verdict,
+            crate::mm::page_table::EnsureWritable::AlreadyWritable
+        )
     }
 }
 use crate::mm::page_table::{FrameSource, MapError, PoolSource};

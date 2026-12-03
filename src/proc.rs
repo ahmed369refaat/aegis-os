@@ -430,9 +430,9 @@ pub const SERVICE_PATH_MAX: usize = 128;
 /// The most dependencies one service may name (fixed buffer,
 /// no_std). Two is the realistic ceiling at this scale (a mount
 /// service depends on the disk driver and maybe the fsck), and the
-/// E4-1 encode keeps the record at 130 bytes: budget 1 + path_len 1
-/// + path 128 + deps 2×4 — the wire layout is UNCHANGED for
-/// dependency-free services (deps default to [u16::MAX; 2]).
+/// E4-1 encode keeps the record at 130 bytes: budget 1, path_len 1,
+/// path 128, deps 2×4 — the wire layout is UNCHANGED for
+/// dependency-free services (deps default to `[u16::MAX; 2]`).
 pub const MAX_DEPS: usize = 2;
 
 /// One supervised service: the exec path, the restart budget — how

@@ -607,18 +607,15 @@ mod tests {
                 let at = next() as usize % 512;
                 mm[at] = (next() & 0xFF) as u8;
             }
-            match parse_mbr(&mm) {
-                Ok(parts) => {
-                    // Every parsed partition is typed, non-wrapping
-                    // geometry (the parser's own invariant).
-                    for p in parts.iter().flatten() {
-                        assert!(p.start_lba.checked_add(p.sectors).is_some());
-                    }
-                    if parts.iter().any(|p| p.is_some()) {
-                        mbr_ok += 1;
-                    }
+            if let Ok(parts) = parse_mbr(&mm) {
+                // Every parsed partition is typed, non-wrapping
+                // geometry (the parser's own invariant).
+                for p in parts.iter().flatten() {
+                    assert!(p.start_lba.checked_add(p.sectors).is_some());
                 }
-                Err(_) => {}
+                if parts.iter().any(|p| p.is_some()) {
+                    mbr_ok += 1;
+                }
             }
             // ── GPT header: mutate the header sector ──
             let mut gh = h;
@@ -627,15 +624,12 @@ mod tests {
                 let at = next() as usize % 512;
                 gh[at] = (next() & 0xFF) as u8;
             }
-            match parse_gpt_header(&gh) {
-                Ok(hdr) => {
-                    // A passing header keeps the spec's geometry
-                    // invariants the parser enforces.
-                    assert_eq!(hdr.num_entries, 4);
-                    assert_eq!(hdr.entry_size, 128);
-                    gpt_hdr_ok += 1;
-                }
-                Err(_) => {}
+            if let Ok(hdr) = parse_gpt_header(&gh) {
+                // A passing header keeps the spec's geometry
+                // invariants the parser enforces.
+                assert_eq!(hdr.num_entries, 4);
+                assert_eq!(hdr.entry_size, 128);
+                gpt_hdr_ok += 1;
             }
             // ── GPT entries: mutate the entries sector, parse under
             // the CLEAN header but the MUTATED stored CRC ──
@@ -646,16 +640,13 @@ mod tests {
                 ge[at] = (next() & 0xFF) as u8;
             }
             let hdr = parse_gpt_header(&h).expect("clean header");
-            match parse_gpt_entries(&ge, &hdr, crc32(&ge)) {
-                Ok(gpt) => {
-                    for p in gpt.parts.iter().flatten() {
-                        assert!(p.first_lba <= p.last_lba);
-                    }
-                    if gpt.count >= 1 {
-                        gpt_ent_ok += 1;
-                    }
+            if let Ok(gpt) = parse_gpt_entries(&ge, &hdr, crc32(&ge)) {
+                for p in gpt.parts.iter().flatten() {
+                    assert!(p.first_lba <= p.last_lba);
                 }
-                Err(_) => {}
+                if gpt.count >= 1 {
+                    gpt_ent_ok += 1;
+                }
             }
             // The corpus is not trivially refusing: round 0 is the
             // pristine fixture triple.
