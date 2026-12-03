@@ -127,6 +127,73 @@ pub fn copy_out_bytes(buf: u64, bytes: &[u8], write: &dyn Fn(u64, u8)) -> u64 {
     bytes.len() as u64
 }
 
+/// P2 (the kernel-write writability contract): the writability-aware
+/// copy-OUT. Every page covering `[buf, buf+bytes.len())` must first
+/// be a present user page (`is_user_page`), then be made writable —
+/// `ensure_writable` returns whether the page is writable NOW (on
+/// target it breaks CoW first: a demoted fork-shared page whose
+/// region is writable gets copied and repointed RW; a page that is
+/// genuinely read-only stays read-only and the answer is false).
+/// Only when EVERY page is writable does one byte land; a page that
+/// cannot be made writable refuses the whole copy with 0 (the caller
+/// answers EFAULT — never a CPL0 #PF into the copy routine, which
+/// fault classification would bill to the kernel and halt).
+///
+/// All-or-nothing is the Linux put_user discipline: a partial copy
+/// into a later read-only page would leave torn data in memory the
+/// program may then read — better to write nothing at all.
+///
+/// An EMPTY copy is not a refusal: a zero-byte read at EOF is a legal
+/// syscall answer (Count(0)), so it reports success (0 bytes written,
+/// same return value — the callers distinguish "wrote 0 of 0" from
+/// "refused" by checking `bytes.is_empty()` themselves only when the
+/// distinction matters).
+pub fn copy_out_writable(
+    buf: u64,
+    bytes: &[u8],
+    user_limit: u64,
+    page: u64,
+    is_user_page: &dyn Fn(u64) -> bool,
+    ensure_writable: &dyn Fn(u64) -> bool,
+    write: &dyn Fn(u64, u8),
+) -> u64 {
+    let len = bytes.len() as u64;
+    if len == 0 {
+        // Not a failure: an empty payload cannot be refused — the
+        // buffer may be anything (even null). Callers that need to
+        // validate an empty range do it in validate_user_range
+        // before the copy, as every syscall arm already does.
+        return 0;
+    }
+    // The span must be in the user half before anything is touched.
+    if let Err(_) = span_pages(buf, len, u64::MAX, user_limit, page) {
+        return 0;
+    }
+    let mask = page - 1;
+    let first = buf & !mask;
+    let last = (buf + len - 1) & !mask;
+    // Pass 1 — every covering page: present+user, then writable (the
+    // CoW break happens here, before any byte lands).
+    let mut va = first;
+    loop {
+        if !is_user_page(va) {
+            return 0;
+        }
+        if !ensure_writable(va) {
+            return 0;
+        }
+        if va == last {
+            break;
+        }
+        va += page;
+    }
+    // Pass 2 — the byte-exact copy (same as copy_out_bytes).
+    for (off, b) in bytes.iter().enumerate() {
+        write(buf + off as u64, *b);
+    }
+    len
+}
+
 /// Why a bounded C-string read from user memory refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CstrError {
@@ -458,6 +525,175 @@ mod tests {
         assert_eq!(
             read_user_cstr(0x1000, 16, LIMIT, PAGE, &present, &nul_first, &mut out),
             Ok(0)
+        );
+    }
+
+    /// P2 (the kernel-write writability fix): the fake page oracle the
+    /// copy-out tests use. One page (0x2000) is writable; one (0x1000)
+    /// is a DEMOTED CoW page (PTE says RO but the region is writable
+    /// and the frame is shared); one (0x3000) is genuinely read-only.
+    /// `break_cow` is the oracle's write half: the CoW page becomes
+    /// writable once broken, exactly the way the kernel's copy path
+    /// must break it BEFORE writing.
+    struct PageState {
+        writable: bool,
+        /// A demoted CoW page: writable-in-policy, RO-in-PTE until the
+        /// break callback runs.
+        cow: bool,
+        broken: u32,
+    }
+
+    fn cow_fixture() -> [PageState; 3] {
+        [
+            PageState {
+                writable: false,
+                cow: true,
+                broken: 0,
+            }, // 0x1000
+            PageState {
+                writable: true,
+                cow: false,
+                broken: 0,
+            }, // 0x2000
+            PageState {
+                writable: false,
+                cow: false,
+                broken: 0,
+            }, // 0x3000 — genuinely read-only
+        ]
+    }
+
+    fn page_of(va: u64) -> usize {
+        ((va & !0xFFF) / 0x1000) as usize - 1
+    }
+
+    /// P2 regression A: an RX/read-only output buffer must be refused
+    /// with ZERO bytes written — the old path validated present+user
+    /// only and then the write took a CPL0 #PF (KernelBugUserCopy,
+    /// halt). EFAULT, not a halt.
+    #[test]
+    fn copy_out_writable_refuses_read_only_before_any_write() {
+        use core::cell::RefCell;
+        let pages = RefCell::new(cow_fixture());
+        let written = RefCell::new([0u8; 16]);
+        let n = copy_out_writable(
+            0x3000,
+            &[0xAA, 0xBB],
+            LIMIT,
+            PAGE,
+            &|va| {
+                let p = pages.borrow();
+                let s = &p[page_of(va)];
+                s.writable || s.cow
+            }, // readable/present oracle (present+user)
+            &|va| {
+                let mut p = pages.borrow_mut();
+                let s = &mut p[page_of(va)];
+                if s.cow && s.broken == 0 {
+                    // The CoW break: the demoted page goes RW before
+                    // any byte of the copy lands.
+                    s.cow = false;
+                    s.writable = true;
+                    s.broken = 1;
+                }
+                s.writable
+            },
+            &|va, b| {
+                let mut w = written.borrow_mut();
+                w[(va - 0x3000) as usize] = b;
+            },
+        );
+        assert_eq!(n, 0, "the read-only page must be refused, not written");
+        assert_eq!(
+            written.borrow()[..2],
+            [0, 0],
+            "no byte may land before the refusal"
+        );
+        assert_eq!(pages.borrow()[2].broken, 0, "the RO page is not CoW");
+    }
+
+    /// P2 regression B: a demoted CoW page (fork demoted it RO; the
+    /// region is writable; refs > 1) must be BROKEN first — the write
+    /// then succeeds and the data is correct. This is exactly the
+    /// after-fork read/clock_gettime/wait4-into-untouched-CoW-page
+    /// shape: the old path faulted in the kernel because
+    /// try_cow_recovery only runs for CPL3 faults.
+    #[test]
+    fn copy_out_writable_breaks_cow_then_writes_the_data() {
+        use core::cell::RefCell;
+        let pages = RefCell::new(cow_fixture());
+        let written = RefCell::new([0u8; 8]);
+        let n = copy_out_writable(
+            0x1000,
+            &[1, 2, 3, 4],
+            LIMIT,
+            PAGE,
+            &|va| {
+                let p = pages.borrow();
+                let s = &p[page_of(va)];
+                s.writable || s.cow
+            },
+            &|va| {
+                let mut p = pages.borrow_mut();
+                let s = &mut p[page_of(va)];
+                if s.cow && s.broken == 0 {
+                    s.cow = false;
+                    s.writable = true;
+                    s.broken = 1;
+                }
+                s.writable
+            },
+            &|va, b| {
+                let mut w = written.borrow_mut();
+                w[(va - 0x1000) as usize] = b;
+            },
+        );
+        assert_eq!(n, 4, "the CoW page serves the copy after the break");
+        assert_eq!(written.borrow()[..4], [1, 2, 3, 4], "data correct");
+        assert_eq!(pages.borrow()[0].broken, 1, "the break ran exactly once");
+    }
+
+    /// P2 regression C: a plain writable page takes the copy with no
+    /// CoW machinery — and a range that spans writable + read-only
+    /// pages writes NOTHING (fail the whole copy, EFAULT, before any
+    /// byte lands — the Linux put_user discipline: copy out only
+    /// after every page is known writable).
+    #[test]
+    fn copy_out_writable_all_or_nothing_across_pages() {
+        use core::cell::RefCell;
+        let pages = RefCell::new(cow_fixture());
+        let written = RefCell::new([0u8; 8]);
+        // 0x2FF8..0x3008 spans page 0x2000 (RW) and 0x3000 (RO).
+        let n = copy_out_writable(
+            0x2FF8,
+            &[9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9],
+            LIMIT,
+            PAGE,
+            &|va| {
+                let p = pages.borrow();
+                let s = &p[page_of(va)];
+                s.writable || s.cow
+            },
+            &|va| {
+                let mut p = pages.borrow_mut();
+                let s = &mut p[page_of(va)];
+                if s.cow && s.broken == 0 {
+                    s.cow = false;
+                    s.writable = true;
+                    s.broken = 1;
+                }
+                s.writable
+            },
+            &|va, b| {
+                let mut w = written.borrow_mut();
+                w[16 - (0x3008 - va) as usize] = b;
+            },
+        );
+        assert_eq!(n, 0, "a copy touching a read-only page is refused whole");
+        assert_eq!(
+            written.borrow().iter().filter(|&&b| b != 0).count(),
+            0,
+            "not one byte of the refused copy landed"
         );
     }
 }

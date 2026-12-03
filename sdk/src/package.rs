@@ -384,7 +384,11 @@ fn validate_name(name: &str) -> Result<(), ManifestError> {
     }
     for p in [&b[..slash], &b[slash + 1..]] {
         for &c in p {
-            if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.' || c == b'_')
+            if !(c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || c == b'-'
+                || c == b'.'
+                || c == b'_')
             {
                 return Err(ManifestError::BadName);
             }

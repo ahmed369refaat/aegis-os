@@ -905,7 +905,9 @@ fn try_cow_recovery(f: &ExceptionFrame) -> bool {
         // domain by design — but SILENTLY is the lie this round found
         // live (init died with no line naming why). The loud marker:
         // whoever reads the log sees the OOM, not a mystery exit.
-        crate::serial::write_str("[COW ] OOM: the pool has no frame for the copy — the domain dies (see ADR-0069)\n");
+        crate::serial::write_str(
+            "[COW ] OOM: the pool has no frame for the copy — the domain dies (see ADR-0069)\n",
+        );
         return false;
     };
     let mut off = 0u64;

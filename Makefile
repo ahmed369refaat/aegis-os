@@ -16,7 +16,10 @@ boot:
 	./boot.sh --verify
 
 test:
-	cargo test --workspace
+	# The policy core's Kernel<4096> state (~455 KiB) plus the deep
+	# park/recursion tests measurably overflow the default test-thread
+	# stack — the same pin ci.yml carries (K20/P0-1).
+	RUST_MIN_STACK=16777216 cargo test --workspace
 
 test-qemu: test-qemu-pr14
 

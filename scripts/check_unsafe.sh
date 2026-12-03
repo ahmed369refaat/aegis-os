@@ -31,7 +31,7 @@ done < <(grep -rn "unsafe" src/ --include="*.rs" \
 while IFS= read -r line; do
   file=${line%%:*}
   case "$file" in
-    kernel-x86_64/src/arch/*|kernel-x86_64/src/boot/*|kernel-x86_64/src/hw.rs|kernel-x86_64/src/memops.rs|kernel-x86_64/src/sched/*|kernel-x86_64/src/exec_registry.rs|kernel-x86_64/src/pkgsrc.rs)
+    kernel-x86_64/src/arch/*|kernel-x86_64/src/boot/*|kernel-x86_64/src/hw.rs|kernel-x86_64/src/memops.rs|kernel-x86_64/src/sched/*|kernel-x86_64/src/exec_registry.rs|kernel-x86_64/src/pkgsrc.rs|kernel-x86_64/src/drvstack/ext2.rs)
       # allowlisted — and the module must actually carry the allow attribute
       ;;
     *)
@@ -51,18 +51,25 @@ for f in kernel-x86_64/src/arch/gdt.rs kernel-x86_64/src/arch/idt.rs kernel-x86_
          kernel-x86_64/src/boot/mod.rs kernel-x86_64/src/sched/context.rs \
          kernel-x86_64/src/hw.rs kernel-x86_64/src/memops.rs \
          kernel-x86_64/src/exec_registry.rs \
-         kernel-x86_64/src/pkgsrc.rs; do
+         kernel-x86_64/src/pkgsrc.rs \
+         kernel-x86_64/src/drvstack/ext2.rs; do
   grep -q "allow(unsafe_code)" "$f" || { echo "FAIL: $f lost its allow(unsafe_code) declaration" >&2; fail=1; }
 done
 
 # 4. Ratchet: the unsafe usage count in the allowlist must not grow
-#    beyond scripts/unsafe-count.txt. Raising the baseline requires an
+#    beyond scripts/unsafe-count.txt. The count is REAL unsafe usages
+#    (blocks and inline unsafe expressions) — the #[unsafe(no_mangle)]
+#    / #[unsafe(naked)] ATTRIBUTE lines are not unsafe code and are
+#    excluded. The counted set includes every allowlisted file:
+#    exec_registry.rs (K20/P0-3), pkgsrc.rs (K23) and
+#    drvstack/ext2.rs (R10-C/ADR-0068) ride the same ratchet. Raising the baseline requires an
 #    ADR reference in the PR that changes it; shrinking is always fine
 #    (lower the file in the same PR).
 BASELINE_FILE="scripts/unsafe-count.txt"
-COUNT=$(grep -rn "unsafe" kernel-x86_64/src/arch/ kernel-x86_64/src/boot/ kernel-x86_64/src/hw.rs kernel-x86_64/src/memops.rs kernel-x86_64/src/sched/ --include="*.rs" \
+COUNT=$(grep -rn "unsafe" kernel-x86_64/src/arch/ kernel-x86_64/src/boot/ kernel-x86_64/src/hw.rs kernel-x86_64/src/memops.rs kernel-x86_64/src/sched/ kernel-x86_64/src/exec_registry.rs kernel-x86_64/src/pkgsrc.rs kernel-x86_64/src/drvstack/ext2.rs --include="*.rs" \
   | grep -v "allow(unsafe_code)" \
   | grep -v "deny(unsafe_code)" \
+  | grep -v '#\[unsafe(' \
   | grep -vE ':[0-9]+:\s*(//|/\*|\*)' \
   | grep -vc "^$" || true)
 BASELINE=$(grep -E '^[0-9]+$' "$BASELINE_FILE" | tail -1)
