@@ -112,6 +112,77 @@ pub enum Phase {
     Established,
 }
 
+/// P1-2: the weak-share gate, ONE place, constant-time. Two classes
+/// of weakness, both fatal to secrecy:
+///
+/// 1. **All-zero shared secret** (RFC 8446 §7.4.2's MANDATORY abort):
+///    the peer point is small-order torsion that annihilates our
+///    scalar — the "secret" is zero, public, and the schedule would
+///    be attacker-known.
+/// 2. **Bad INPUT encodings** the ladder would otherwise silently
+///    accept: a non-canonical u >= p (the encoding does not name a
+///    unique field element — p itself decodes to u=0, p+1 to u=1),
+///    and the well-known small-order u-coordinates (0, 1, and the
+///    large torsion pair). The attacker KNOWS the shared value for
+///    every one of these BEFORE we run — nonzero for u=1 (the scalar
+///    itself, low bits), zero for the others; both are public, so
+///    both abort here.
+///
+/// Constant-time discipline: the byte OR-fold has no branch on data;
+/// the input comparisons fold byte differences into an accumulator
+/// the same way (no early exit, no secret-dependent branch — the
+/// inputs here are PEER-controlled, so a timing leak would tell the
+/// attacker which rejection fired, nothing more; the fold gives even
+/// that away for free).
+fn weak_share(ecdhe: &[u8; 32], peer: &[u8; 32]) -> bool {
+    // (1) all-zero output.
+    let mut nz: u8 = 0;
+    for &b in ecdhe.iter() {
+        nz |= b;
+    }
+    // (2) non-canonical input: u >= p. p = 2^255-19 little-endian;
+    // u >= p iff u > p-1 — compare as big-endian fold of the
+    // little-endian bytes from the top down.
+    const P: [u8; 32] = [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    let mut above: u8 = 0; // set if u > p-1 at the first differing byte
+    let mut equal: u8 = 1; // still equal so far
+    for i in (0..32).rev() {
+        let gt = ((peer[i] > P[i]) as u8) & equal;
+        above |= gt;
+        equal &= (peer[i] == P[i]) as u8;
+    }
+    // u >= p means above OR (equal == 1, i.e. u == p exactly).
+    let over = above | equal;
+    // (3) the small-order u-coordinates: 0 and 1 (the torsion
+    // generators; every other torsion point needs the LADDER to
+    // identify, but 0/1 as ENCODINGS are the attacker's cheapest
+    // picks and the ones RFC 7748 names). p-1 and p+1 reduce to
+    // small-order results too — caught by (2)'s neighborhood check
+    // and the zero-output check.
+    let mut is_zero: u8 = 1;
+    let mut is_one: u8 = 1;
+    for i in 0..32 {
+        is_zero &= (peer[i] == 0) as u8;
+        is_one &= (peer[i] == if i == 0 { 1 } else { 0 }) as u8;
+    }
+    // p-1's encoding (2^255-20): the one torsion point whose encoding
+    // IS canonical — fold it in directly.
+    let mut is_pm1: u8 = 1;
+    for i in 0..32 {
+        let want = match i {
+            0 => 0xec,
+            31 => 0x7f,
+            _ => 0xff,
+        };
+        is_pm1 &= (peer[i] == want) as u8;
+    }
+    (nz == 0) | (over == 1) | (is_zero == 1) | (is_one == 1) | (is_pm1 == 1)
+}
+
 /// Refusals, each named.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Error {
@@ -130,6 +201,11 @@ pub enum Error {
     TooEarly,
     TooLate,
     Buffer,
+    /// P1-2: the peer's X25519 share produced the all-zero shared
+    /// secret (a low-order or non-canonical peer point). RFC 8446
+    /// §7.4.2 makes aborting MANDATORY: the attacker knows the
+    /// "secret", so the key schedule would be public.
+    WeakKeyShare,
 }
 
 impl Error {
@@ -141,6 +217,7 @@ impl Error {
             Error::BadVersion => "not TLS 1.3",
             Error::BadCipher => "cipher not negotiated",
             Error::BadKeyShare => "no x25519 key share",
+            Error::WeakKeyShare => "weak x25519 share (all-zero shared secret)",
             Error::BadAlpn => "the ALPN answer is not one we offered",
             Error::NameMismatch => "the certificate name is not the host we asked",
             Error::CertMalformed => "certificate walk failed",
@@ -557,7 +634,17 @@ impl<'a> Client<'a> {
             return Err(Error::BadKeyShare);
         };
         // ECDHE + the key schedule + both record cryptos.
+        // P1-2: RFC 8446 §7.4.2 — an all-zero shared secret means the
+        // peer's point is low-order (u=0, u=1, torsion, or a
+        // non-canonical u >= p): the "secret" is public, the schedule
+        // would be attacker-known. Abort, typed, constant-time (the
+        // OR-fold below has no data-dependent branch; the check runs
+        // on the raw 32 bytes BEFORE any validation arithmetic — so
+        // non-canonical encodings that reduce to 0/1 die here too).
         let ecdhe = x25519::shared(&self.cfg.client_private, &server_public);
+        if weak_share(&ecdhe, &server_public) {
+            return Err(Error::WeakKeyShare);
+        }
         // The record's payload IS the whole handshake message.
         let msg_len = 4 + body.len();
         self.transcript.message(&payload[..msg_len]);

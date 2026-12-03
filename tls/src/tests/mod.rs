@@ -291,8 +291,10 @@ use std::net::TcpStream;
 #[allow(unused_imports)]
 use std::process::{Child, Command};
 
+pub(crate) mod low_order;
+
 const PIN: [u8; 32] = hex("336a06e3f7a9c210adc95dcbeddb980f002585d937bde4ca3defb7e7fe816fc0");
-const CLIENT_PRIVATE: [u8; 32] =
+pub(crate) const CLIENT_PRIVATE: [u8; 32] =
     hex("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90");
 const CLIENT_RANDOM: [u8; 32] =
     hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
