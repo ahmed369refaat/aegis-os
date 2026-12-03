@@ -598,6 +598,13 @@ impl PageTables {
                     break 'outer;
                 }
             };
+            // P1: scrub EVERY table frame the child owns — the pool
+            // hands out frames scrubbed-on-FREE only; a frame from
+            // never-scrubbed RAM carries hostile present+user+writable
+            // garbage that this tree would otherwise adopt as live
+            // PTEs (the same discipline `PageTables::new` and
+            // `pt_for` already keep).
+            memops::scrub_frame(pdpt_pa);
 
             Self::set_entry(child_pml4, pml4i, pdpt_pa | mid_flags);
             for pdpti in 0..512usize {
@@ -619,6 +626,7 @@ impl PageTables {
                         break 'outer;
                     }
                 };
+                memops::scrub_frame(pd_pa);
 
                 Self::set_entry(pdpt_pa, pdpti, pd_pa | mid_flags);
                 for pdi in 0..512usize {
@@ -637,6 +645,7 @@ impl PageTables {
                             break 'outer;
                         }
                     };
+                    memops::scrub_frame(pt_pa);
 
                     Self::set_entry(pd_pa, pdi, pt_pa | mid_flags);
                     for pti in 0..512usize {
@@ -1082,5 +1091,119 @@ mod tests {
         assert!(pt.pte_of(BASE).is_none(), "rolled back: no PTE survives");
         assert!(pt.translate(BASE + PAGE).is_none());
         assert_eq!(space.used_pages(), 0, "policy region withdrawn");
+    }
+
+    /// A frame source standing in for NEVER-SCRUBBED RAM: every frame it
+    /// hands out comes pre-filled with a hostile "present + user +
+    /// writable" PTE pattern (pointing at plausible physical frames),
+    /// the exact garbage a real boot can serve when the pool claims
+    /// memory the firmware or a previous occupant dirtied and nobody
+    /// zeroed. `PageTables::new`/`map_region` scrub their frames, so the
+    /// only path that could leak the pattern into live tables is one
+    /// that skips the scrub.
+    struct GarbageSource {
+        inner: TestSource,
+    }
+
+    impl GarbageSource {
+        /// The dirt happens at hand-out time, so every allocation —
+        /// tables included — receives the pattern.
+        fn new(n: usize) -> Self {
+            GarbageSource {
+                inner: TestSource::new(n),
+            }
+        }
+    }
+
+    impl FrameSource for GarbageSource {
+        fn alloc_frame(&mut self) -> Result<u64, MapError> {
+            let pa = self.inner.alloc_frame()?;
+            // Every word in the frame looks like a live PTE: present +
+            // user + writable, "pointing" at its own frame's base.
+            // The pattern is hostile to the TABLE LOGIC — a walk through
+            // an unwritten slot sees hundreds of phantom present leaves
+            // — while every dereference chain it induces stays inside
+            // this one valid, allocated frame: the failure mode the
+            // test proves is a legible assertion, not a host SIGSEGV.
+            for i in 0..512u64 {
+                memops::write_u64(pa + i * 8, pa | 0x7);
+            }
+            Ok(pa)
+        }
+        fn free_frame(&mut self, pa: u64) -> Result<(), MapError> {
+            self.inner.free_frame(pa)
+        }
+    }
+
+    /// P1 regression: `clone_for_fork`'s child PDPT/PD/PT frames were
+    /// allocated and NEVER scrubbed — on unscrubbed RAM the child's tree
+    /// carried hundreds of hostile present+user+writable entries the
+    /// parent never had. The child must hold ONLY the parent's cloned
+    /// entries: the mapped page itself, RO (the CoW demote), and no
+    /// phantom neighbors above or below it.
+    #[test]
+    fn clone_for_fork_never_leaves_unscrubbed_garbage_entries() {
+        // The FrameShares geometry must cover the TestSource slab so
+        // acquire() counts the parent's real data frames: point the
+        // shares base BELOW the slab and give it a frame count that
+        // spans all 32 slab frames. KERNEL_POOL_FRAMES-sized tables are
+        // huge on the host; a 64-entry FrameShares over the slab is
+        // the same API in a host-sized footprint.
+        let n = 32usize;
+        let mut src = GarbageSource::new(n);
+
+        // Parent: one RW user page (BASE) through the normal, scrubbing
+        // path. PML4 + PDPT + PD + PT + 1 data frame.
+        let mut parent = PageTables::new(&mut src).unwrap();
+        let mut space = AddressSpace::new(8);
+        parent
+            .map_region(&mut space, BASE, PAGE_SIZE, rw(), &mut src)
+            .unwrap();
+        assert!(parent.pte_of(BASE).is_some());
+
+        // The shares window must cover THIS source's slab (a fresh Vec
+        // per GarbageSource — a probe source would answer a different
+        // address). The parent's own data frame anchors it: the slab is
+        // 32 contiguous frames and the data frame is the 5th handed
+        // out, so the window [data_frame's slab base, +8192 frames) —
+        // with the base aligned DOWN to the 32-frame slab — covers
+        // every frame the source owns.
+        let data_pa = parent.translate(BASE).unwrap();
+        let slab_base = data_pa & !((n as u64 - 1) * 4096); // 32-frame align
+        let mut shares =
+            aegis_os::frame_share::FrameShares::<{ crate::frames::KERNEL_POOL_FRAMES }>::new(
+                slab_base, 4096,
+            );
+
+        // The success path: the child must have ONLY the cloned entry.
+        let child = parent
+            .clone_for_fork(&mut src, &mut shares, 1)
+            .unwrap();
+
+        // The one real entry: present, RO (CoW demote), pointing at the
+        // SAME physical frame the parent maps.
+        let p = parent.pte_of(BASE).expect("parent keeps its mapping");
+        let c = child.pte_of(BASE).expect("child has the cloned entry");
+        assert_eq!(c & ADDR_MASK, p & ADDR_MASK, "same physical frame");
+        assert_eq!(c & pte::PTE_W, 0, "child copy is the RO demote");
+        assert!(c & pte::PTE_P != 0 && c & pte::PTE_U != 0);
+
+        // The neighbors — every OTHER user VA in the child's user half
+        // — must be ABSENT. The garbage pattern would have made
+        // hundreds of them "present".
+        for probe in [
+            BASE - PAGE,    // below (guard gap)
+            BASE + PAGE,    // above (guard gap)
+            0x30_0000,     // a different 2-MiB PD — garbage's favorite
+            0x1_0000_0000,  // a different PML4 half-entry
+        ] {
+            if probe == 0 {
+                continue;
+            }
+            assert!(
+                child.pte_of(probe).is_none(),
+                "child table has a phantom entry at {probe:#x}"
+            );
+        }
     }
 }

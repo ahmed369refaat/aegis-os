@@ -489,7 +489,6 @@ mod exec {
         use crate::arch::syscall_frame::{
             OFF_R10, OFF_R11, OFF_R8, OFF_R9, OFF_RAX, OFF_RBX, OFF_RCX, OFF_RDI, OFF_RDX, OFF_RSI,
         };
-        use crate::mm::user_range::copy_out_bytes;
         use aegis_os::sigframe::{self, InterruptedImage};
 
         let user_rsp = crate::arch::syscall_entry::user_rsp_save();
@@ -533,15 +532,26 @@ mod exec {
         sigframe::build(sig, cookie, restorer, &img, &mut frame);
         // Write the frame onto the user stack under the blessed window
         // (the span was validated above; the current CR3 is the run's).
+        // P2: the writability-aware copy — a signal frame onto a
+        // fork-demoted CoW stack page is served (break, then write);
+        // a genuinely RO target skips delivery (the signal stays
+        // pending, exactly the blown-stack contract).
         IN_USER_COPY.store(true, Ordering::SeqCst);
         if crate::hw::smap_active() {
             crate::hw::stac();
         }
-        let _ = copy_out_bytes(new_rsp, &frame, &|va, b| memops::write_u8_va(va, b));
+        let wrote = copy_out_writable(run, new_rsp, &frame);
         if crate::hw::smap_active() {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
+        if wrote == 0 {
+            // The frame could not land (a read-only target — a blown
+            // stack's twin): the signal stays pending, the image is
+            // untouched, and the domain's own next fault is the loud
+            // answer, exactly the blown-stack contract.
+            return;
+        }
         // Rewrite the in-flight frame: the stub SYSRETs into the
         // handler with RDI = signum; the interrupted RAX (this
         // syscall's result) lives on in the signal frame.
@@ -930,9 +940,10 @@ mod exec {
     /// sizes it exactly (BUILD.md); anything shorter is EINVAL
     /// before the core runs.
     fn sys_stat(run: &mut crate::sched::context::UserRun, path_va: u64, out_va: u64) -> u64 {
-        use crate::mm::user_range::copy_out_bytes;
         use aegis_os::sys::SysRequest;
         const STAT_OUT: u64 = 24;
+        // P2: present+user only here; the writability check rides the
+        // copy itself (CoW broken first, RO refused as EFAULT below).
         if !validate_user_range(run, out_va, STAT_OUT, STAT_OUT) {
             if let Some(k) = context::kernel_mut() {
                 let _ = k.report_fault(run.domain);
@@ -963,11 +974,14 @@ mod exec {
                 if crate::hw::smap_active() {
                     crate::hw::stac();
                 }
-                let wrote = copy_out_bytes(out_va, &kbuf, &|va, b| memops::write_u8_va(va, b));
+                let wrote = copy_out_writable(run, out_va, &kbuf);
                 if crate::hw::smap_active() {
                     crate::hw::clac();
                 }
                 IN_USER_COPY.store(false, Ordering::SeqCst);
+                if wrote == 0 {
+                    return (-EFAULT) as u64;
+                }
                 wrote
             }
             Ok(_) => 0,
@@ -1042,7 +1056,6 @@ mod exec {
     /// window. 0 = nothing typed yet (the shell's poll signal; this
     /// TTY has no EOF — the idle shell exits on its own timer).
     fn sys_read_console(run: &mut crate::sched::context::UserRun, buf: u64, len: u64) -> u64 {
-        use crate::mm::user_range::copy_out_bytes;
         if len as usize > sysabi::MAX_READ {
             return (-EINVAL) as u64;
         }
@@ -1062,11 +1075,17 @@ mod exec {
         if crate::hw::smap_active() {
             crate::hw::stac();
         }
-        let _ = copy_out_bytes(buf, &kbuf[..n], &|va, b| memops::write_u8_va(va, b));
+        let wrote = copy_out_writable(run, buf, &kbuf[..n]);
         if crate::hw::smap_active() {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
+        if wrote == 0 {
+            if let Some(k) = context::kernel_mut() {
+                let _ = k.report_fault(run.domain);
+            }
+            return (-EFAULT) as u64;
+        }
         n as u64
     }
 
@@ -1120,7 +1139,6 @@ mod exec {
     /// a kernel buffer, copied out through the SMAP window: no
     /// double fetch, no user pointer outside the window.
     fn sys_uname(run: &mut crate::sched::context::UserRun, buf: u64) -> u64 {
-        use crate::mm::user_range::copy_out_bytes;
         if !validate_user_range(run, buf, 390, 390) {
             let _ = context::kernel_mut().map(|k| k.report_fault(run.domain));
             return (-EFAULT) as u64;
@@ -1147,11 +1165,14 @@ mod exec {
         if crate::hw::smap_active() {
             crate::hw::stac();
         }
-        let _ = copy_out_bytes(buf, &out, &|va, b| memops::write_u8_va(va, b));
+        let wrote = copy_out_writable(run, buf, &out);
         if crate::hw::smap_active() {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
+        if wrote == 0 {
+            return (-EFAULT) as u64;
+        }
         0
     }
 
@@ -1160,7 +1181,6 @@ mod exec {
     /// names copy out byte-exact under the blessed SMAP window — the
     /// `sys_pipe_read` shape over the VFS's directory walk.
     fn sys_listdir(run: &mut crate::sched::context::UserRun, fd: u64, buf: u64, len: u64) -> u64 {
-        use crate::mm::user_range::copy_out_bytes;
         if len as usize > sysabi::MAX_READ {
             return (-EINVAL) as u64;
         }
@@ -1190,11 +1210,17 @@ mod exec {
                 if crate::hw::smap_active() {
                     crate::hw::stac();
                 }
-                let wrote = copy_out_bytes(buf, &kbuf[..n], &|va, b| memops::write_u8_va(va, b));
+                let wrote = copy_out_writable(run, buf, &kbuf[..n]);
                 if crate::hw::smap_active() {
                     crate::hw::clac();
                 }
                 IN_USER_COPY.store(false, Ordering::SeqCst);
+                if wrote == 0 {
+                    if let Some(k) = context::kernel_mut() {
+                        let _ = k.report_fault(run.domain);
+                    }
+                    return (-EFAULT) as u64;
+                }
                 wrote
             }
             Ok(_) => 0,
@@ -1259,7 +1285,6 @@ mod exec {
         buf_va: u64,
         buf_len: u64,
     ) -> u64 {
-        use crate::mm::user_range::copy_out_bytes;
         if buf_len == 0 || buf_len > sysabi::MAX_READ as u64 {
             return (-EINVAL) as u64;
         }
@@ -1290,11 +1315,15 @@ mod exec {
         if crate::hw::smap_active() {
             crate::hw::stac();
         }
-        let _ = copy_out_bytes(buf_va, &scratch[..n], &|va, b| memops::write_u8_va(va, b));
+        let wrote = copy_out_writable(run, buf_va, &scratch[..n]);
         if crate::hw::smap_active() {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
+        if wrote == 0 {
+            let _ = context::kernel_mut().map(|k| k.report_fault(run.domain));
+            return (-EFAULT) as u64;
+        }
         n as u64
     }
 
@@ -1382,7 +1411,6 @@ mod exec {
     /// faked), computed from the calibrated TSC, copied out
     /// byte-exact through the page-checked write window.
     fn sys_clock_gettime(run: &mut crate::sched::context::UserRun, clk: u64, ts: u64) -> u64 {
-        use crate::mm::user_range::copy_out_bytes;
         if clk > 1 {
             return (-EINVAL) as u64;
         }
@@ -1400,11 +1428,15 @@ mod exec {
         if crate::hw::smap_active() {
             crate::hw::stac();
         }
-        let _ = copy_out_bytes(ts, &out, &|va, b| memops::write_u8_va(va, b));
+        let wrote = copy_out_writable(run, ts, &out);
         if crate::hw::smap_active() {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
+        if wrote == 0 {
+            let _ = context::kernel_mut().map(|k| k.report_fault(run.domain));
+            return (-EFAULT) as u64;
+        }
         0
     }
 
@@ -2024,10 +2056,12 @@ mod exec {
             Ok(n) => n,
             Err(e) => return e as u64,
         };
-        if wstatus != 0 && !validate_user_write_range(run, wstatus, 4, 4) {
-            if let Some(k) = context::kernel_mut() {
-                let _ = k.report_fault(run.domain);
-            }
+        // P2: the wstatus page is checked at the COPY, not here —
+        // validate_user_write_range demanded PTE_W up front, which a
+        // fork-demoted CoW page fails (a spurious EFAULT for a legal
+        // caller); the copy breaks the CoW first and refuses only
+        // genuinely read-only targets.
+        if wstatus != 0 && wstatus >= pte::USER_LIMIT {
             return (-EFAULT) as u64;
         }
         let Some(k) = context::kernel_mut() else {
@@ -2065,13 +2099,17 @@ mod exec {
                     if crate::hw::smap_active() {
                         crate::hw::stac();
                     }
-                    for (off, b) in word.iter().enumerate() {
-                        memops::write_u8_va(wstatus + off as u64, *b);
-                    }
+                    let wrote = copy_out_writable(run, wstatus, &word);
                     if crate::hw::smap_active() {
                         crate::hw::clac();
                     }
                     IN_USER_COPY.store(false, Ordering::SeqCst);
+                    if wrote == 0 {
+                        // The wstatus could not land (read-only target):
+                        // the child is still reaped (the state transition
+                        // already ran), Linux's wait4(2) answers EFAULT.
+                        return (-EFAULT) as u64;
+                    }
                 }
                 u64::from(reaped)
             }
@@ -2391,7 +2429,6 @@ mod exec {
         buf: u64,
         len: u64,
     ) -> u64 {
-        use crate::mm::user_range::copy_out_bytes;
         if channel > u32::MAX as u64 {
             return (-EINVAL) as u64;
         }
@@ -2420,11 +2457,17 @@ mod exec {
                 if crate::hw::smap_active() {
                     crate::hw::stac();
                 }
-                let wrote = copy_out_bytes(buf, &kbuf[..n], &|va, b| memops::write_u8_va(va, b));
+                let wrote = copy_out_writable(run, buf, &kbuf[..n]);
                 if crate::hw::smap_active() {
                     crate::hw::clac();
                 }
                 IN_USER_COPY.store(false, Ordering::SeqCst);
+                if wrote == 0 {
+                    if let Some(k) = context::kernel_mut() {
+                        let _ = k.report_fault(run.domain);
+                    }
+                    return (-EFAULT) as u64;
+                }
                 wrote
             }
             // READ answers Count (short reads, 0 at EOF).
@@ -2647,7 +2690,6 @@ mod exec {
         buf: u64,
         len: u64,
     ) -> u64 {
-        use crate::mm::user_range::copy_out_bytes;
         use aegis_os::sys::SysRequest;
         if len as usize > sysabi::MAX_READ {
             return (-EINVAL) as u64;
@@ -2687,11 +2729,15 @@ mod exec {
                 if crate::hw::smap_active() {
                     crate::hw::stac();
                 }
-                let wrote = copy_out_bytes(buf, &kbuf[..n], &|va, b| memops::write_u8_va(va, b));
+                let wrote = copy_out_writable(run, buf, &kbuf[..n]);
                 if crate::hw::smap_active() {
                     crate::hw::clac();
                 }
                 IN_USER_COPY.store(false, Ordering::SeqCst);
+                if wrote == 0 {
+                    let _ = k.report_fault(run.domain);
+                    return (-EFAULT) as u64;
+                }
                 wrote
             }
             // READ always answers Count (short reads, 0 at EOF).
@@ -2858,6 +2904,72 @@ mod exec {
                 None => false,
             },
         )
+    }
+
+    /// P2 (the kernel-write writability contract): the COW-AWARE
+    /// copy-out the syscall arms use. Every page of the span must be a
+    /// present user page; then `ensure_page_writable` either finds it
+    /// already writable or breaks the CoW demote FIRST (the same
+    /// machinery the CPL3 fault path runs — a kernel write never takes
+    /// that path, so the break has to happen here); only then do the
+    /// bytes land. A page that is genuinely read-only (RX mapping, RO
+    /// region) refuses the WHOLE copy with 0 — the caller answers
+    /// EFAULT. The write never faults at CPL0, so the fault classifier
+    /// can never bill it to the kernel (the halt path, ADR-0007).
+    fn copy_out_writable(
+        run: &mut crate::sched::context::UserRun,
+        buf: u64,
+        bytes: &[u8],
+    ) -> u64 {
+        // Borrow discipline: the present+user check reads `run`'s
+        // tables immutably while the writability half needs `&mut`
+        // (the CoW break repoints leaves). Two phases over the span —
+        // collect the page list first (immutable), then break/write.
+        let len = bytes.len() as u64;
+        if len == 0 {
+            return 0;
+        }
+        let page = pte::PAGE_SIZE_U64;
+        let mask = page - 1;
+        let end = match buf.checked_add(len) {
+            Some(e) => e,
+            None => return 0,
+        };
+        if buf >= pte::USER_LIMIT || end > pte::USER_LIMIT {
+            return 0;
+        }
+        // Pass 1: every covering page must be a present user page
+        // (same oracle validate_user_range walks).
+        let first = buf & !mask;
+        let last = (buf + len - 1) & !mask;
+        // (a 16-page cap covers every syscall bound: MAX_WRITE 4096,
+        // uname 390, stat 24 — one page or two; the cap keeps this
+        // stack-free.)
+        const PAGES_CAP: usize = 16;
+        let mut page_list = [0u64; PAGES_CAP];
+        let mut n_pages = 0usize;
+        let mut va = first;
+        loop {
+            match run.tables.pte_of(va) {
+                Some(e) if e & pte::PTE_U != 0 && e & pte::PTE_P != 0 => {
+                    page_list[n_pages] = va;
+                    n_pages += 1;
+                }
+                _ => return 0,
+            }
+            if va == last {
+                break;
+            }
+            va += page;
+        }
+        // Pass 2: every page writable now (the CoW break included);
+        // then the byte-exact copy.
+        for i in 0..n_pages {
+            if !crate::mm::shares::ensure_page_writable(run, page_list[i]) {
+                return 0;
+            }
+        }
+        crate::mm::user_range::copy_out_bytes(buf, bytes, &|va, b| memops::write_u8_va(va, b))
     }
 
     fn validate_user_range(

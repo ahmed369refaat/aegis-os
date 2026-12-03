@@ -21,6 +21,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain  # reads rust-toolchain.toml (pinned)
+      - name: Build the gitignored test fixtures (pkg.bin, pkg-caller blob, pkg-fixture)
+        run: |
+          cargo build -p aegis-pkg --bin pkg --profile pkg-image --target x86_64-unknown-none
+          strip --strip-all target/x86_64-unknown-none/pkg-image/pkg -o kernel-x86_64/blob/pkg.bin
+          rustc --edition 2021 --crate-type=lib --emit=obj \
+                --target x86_64-unknown-none -O examples/ring3-pkg-caller/src/lib.rs \
+                -o target/ring3-pkg-caller.o
+          objcopy -O binary -j .text.ring3 target/ring3-pkg-caller.o kernel-x86_64/blob/ring3-pkg-caller.bin
+          cargo build -p aegis-pkg --bin pkg-mkrepo --features signer
+          target/debug/pkg-mkrepo kernel-x86_64/blob/pkg-fixture
       - name: Run unit + integration tests
         run: cargo test --verbose
 
@@ -30,6 +40,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain  # reads rust-toolchain.toml (pinned)
+      - name: Build the gitignored kernel-test blobs (pkg.bin + ring3-pkg-caller.bin)
+        run: |
+          # The host tests include_bytes! these two, but .gitignore keeps
+          # the build artifacts out of the repo (check-no-binaries): a
+          # clean clone must build them BEFORE cargo test, exactly the
+          # way boot.sh's [0d]/[0e] steps do on the boot lanes.
+          cargo build -p aegis-pkg --bin pkg --profile pkg-image --target x86_64-unknown-none
+          strip --strip-all target/x86_64-unknown-none/pkg-image/pkg -o kernel-x86_64/blob/pkg.bin
+          rustc --edition 2021 --crate-type=lib --emit=obj \
+                --target x86_64-unknown-none -O examples/ring3-pkg-caller/src/lib.rs \
+                -o target/ring3-pkg-caller.o
+          objcopy -O binary -j .text.ring3 target/ring3-pkg-caller.o kernel-x86_64/blob/ring3-pkg-caller.bin
       - name: Run the boot-logic and arch-layout tests on the host
         run: cargo test -p aegis-kernel --verbose
 
@@ -127,9 +149,15 @@ jobs:
       - uses: dtolnay/rust-toolchain  # reads rust-toolchain.toml (pinned)
       - name: Assert the dependency graph contains only this repository
         run: |
-          # Every line must be aegis-os or aegis-kernel (path dependency).
+          # Every line must be a first-party path dependency: the root
+          # policy core (aegis-os), the bootable kernel (aegis-kernel)
+          # and the in-repo service crates (aegis-pkg, aegis-tcpip,
+          # aegis-tls, aegis-sdk). Anything else fails the build.
           test -z "$(cargo tree --workspace --prefix none 2>/dev/null \
-            | grep -v '^aegis-os ' | grep -v '^aegis-kernel ' | grep -v '^$' || true)" \
+            | grep -v '^aegis-os ' | grep -v '^aegis-kernel ' \
+            | grep -v '^aegis-pkg ' | grep -v '^aegis-tcpip ' \
+            | grep -v '^aegis-tls ' | grep -v '^aegis-sdk ' \
+            | grep -v '^$' || true)" \
             || (cargo tree --workspace && exit 1)
       - name: Unsafe-code policy (allowlist)
         run: scripts/check_unsafe.sh

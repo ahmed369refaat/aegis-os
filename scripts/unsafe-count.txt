@@ -147,3 +147,14 @@
 # file + CR3 + the tail before halting; the next natural fire names
 # the faulting instruction.
 126
+
+# R12 (CI-fix round): the count is now REAL unsafe usages, not the word
+# "unsafe" — the #[unsafe(no_mangle)]/#[unsafe(naked)] attribute lines
+# (20 of them) stopped counting, and the three files the ratchet
+# skipped joined it: exec_registry.rs (+2, K20/P0-3 — the disk-image
+# static-mut slot), pkgsrc.rs (+2, K23 — the repo fixture's four-slot
+# write-once store) and drvstack/ext2.rs (+4, R10-C/ADR-0068 — the
+# vendor /etc store, SAFETY-documented at each site, which the old
+# script FAILED on outright). 124 blocks in the original four dirs
+# + 8 across the three joined files = 132.
+132
