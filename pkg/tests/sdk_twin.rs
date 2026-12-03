@@ -8,10 +8,10 @@
 //! test goes red BEFORE any vendor builds a package on a broken
 //! wire. The SDK follows the kernel, never leads it.
 
+use aegis_os::proc::{ServiceTable, MAX_DEPS as K_MAX_DEPS, SERVICE_PATH_MAX};
 use aegis_pkg::manifest::{Manifest, SemVer};
 use aegis_sdk::package::{Builder, Dep, FileSpec, SemVer as SdkSemVer};
 use aegis_sdk::service::{Service, Table as SdkTable};
-use aegis_os::proc::{ServiceTable, MAX_DEPS as K_MAX_DEPS, SERVICE_PATH_MAX};
 
 /// The SDK manifest serializes to bytes the real parser round-trips.
 #[test]
@@ -49,10 +49,7 @@ fn sdk_manifest_parses_through_the_real_parser() {
     // manifest back.
     let m: Manifest = Manifest::parse(&out[..n]).expect("the REAL parser accepts SDK bytes");
     assert_eq!(m.name(), b"acme/widget");
-    assert_eq!(
-        m.version,
-        SemVer::release(1, 2, 3)
-    );
+    assert_eq!(m.version, SemVer::release(1, 2, 3));
     assert_eq!(m.maintainer(), b"ACME vendor team");
     assert_eq!(m.description(), b"The widget package");
     assert_eq!(m.deps_len, 1);
@@ -81,11 +78,8 @@ fn sdk_service_wire_decodes_through_the_kernel_decoder() {
     // Declared out of order (pkg with a FORWARD dep on sh) — the
     // SDK settles; the decode must read the settled order.
     let mut t = SdkTable::new();
-    t.push(
-        Service::with_deps("/bin/pkg", 1, &[1])
-            .expect("pkg spec"),
-    )
-    .expect("push pkg");
+    t.push(Service::with_deps("/bin/pkg", 1, &[1]).expect("pkg spec"))
+        .expect("push pkg");
     t.push(Service::new("/bin/sh", 2).expect("sh spec"))
         .expect("push sh");
     let settled = t.settle().expect("a DAG");

@@ -79,9 +79,9 @@ pub fn linux_nr_to_core(nr: u64) -> Option<u64> {
         // `cd`/`pwd`. Linux 80/79, no sub-64 collision: internal 40/41
         // are past the collision belt (33..39) and no hybrid-table
         // legacy translation touches either number (the K22 lesson).
-        80 => Some(SYS_CHDIR as u64),   // chdir(2) — the working directory moves
-        79 => Some(SYS_GETCWD as u64),   // getcwd(2) — the working directory's path
-        _ => None,                      // the whitelist's edge
+        80 => Some(SYS_CHDIR as u64), // chdir(2) — the working directory moves
+        79 => Some(SYS_GETCWD as u64), // getcwd(2) — the working directory's path
+        _ => None,                    // the whitelist's edge
     }
 }
 

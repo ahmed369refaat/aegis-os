@@ -1176,9 +1176,7 @@ mod tests {
             );
 
         // The success path: the child must have ONLY the cloned entry.
-        let child = parent
-            .clone_for_fork(&mut src, &mut shares, 1)
-            .unwrap();
+        let child = parent.clone_for_fork(&mut src, &mut shares, 1).unwrap();
 
         // The one real entry: present, RO (CoW demote), pointing at the
         // SAME physical frame the parent maps.
@@ -1192,10 +1190,10 @@ mod tests {
         // — must be ABSENT. The garbage pattern would have made
         // hundreds of them "present".
         for probe in [
-            BASE - PAGE,    // below (guard gap)
-            BASE + PAGE,    // above (guard gap)
+            BASE - PAGE,   // below (guard gap)
+            BASE + PAGE,   // above (guard gap)
             0x30_0000,     // a different 2-MiB PD — garbage's favorite
-            0x1_0000_0000,  // a different PML4 half-entry
+            0x1_0000_0000, // a different PML4 half-entry
         ] {
             if probe == 0 {
                 continue;

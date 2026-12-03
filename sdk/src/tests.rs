@@ -14,8 +14,16 @@ fn catalog_has_the_ten_kernel_profiles() {
     // card or this count goes red (the twin discipline).
     assert_eq!(crate::domain::CATALOG.len(), 10);
     for name in [
-        "service", "parser", "driver", "plugin", "netd", "tcpip",
-        "net-client", "pkg", "pkg-caller", "app",
+        "service",
+        "parser",
+        "driver",
+        "plugin",
+        "netd",
+        "tcpip",
+        "net-client",
+        "pkg",
+        "pkg-caller",
+        "app",
     ] {
         assert!(profile_named(name).is_ok(), "missing {name}");
     }
@@ -31,10 +39,18 @@ fn domain_spec_validates_shape() {
     .validate()
     .expect("valid spec");
     assert_eq!(card.quota_pages, 256);
-    assert!(DomainSpec { profile: "nope", exe: "/bin/x" }
-        .validate()
-        .is_err());
-    assert!(DomainSpec { profile: "service", exe: "" }.validate().is_err());
+    assert!(DomainSpec {
+        profile: "nope",
+        exe: "/bin/x"
+    }
+    .validate()
+    .is_err());
+    assert!(DomainSpec {
+        profile: "service",
+        exe: ""
+    }
+    .validate()
+    .is_err());
 }
 
 // ── service ─────────────────────────────────────────────────────────
@@ -68,12 +84,18 @@ fn service_table_settles_and_encodes_the_e4_1_wire() {
     // points at index 0 (sh, after the reorder) — the E4-1 wire's
     // whole point.
     assert_eq!(out[1 + crate::service::RECORD_BYTES], 1);
-    assert_eq!(&out[3 + crate::service::RECORD_BYTES..11 + crate::service::RECORD_BYTES], b"/bin/pkg");
+    assert_eq!(
+        &out[3 + crate::service::RECORD_BYTES..11 + crate::service::RECORD_BYTES],
+        b"/bin/pkg"
+    );
     // pkg's dep on the wire is declaration index 1 (sh) — the
     // kernel's encode writes the DECLARED indices; the blob's
     // walker sees the settled order and the declared dep alike
     // (the twin pins the kernel's exact behavior).
-    assert_eq!(out[131 + crate::service::RECORD_BYTES..133 + crate::service::RECORD_BYTES], [0x01, 0x00]);
+    assert_eq!(
+        out[131 + crate::service::RECORD_BYTES..133 + crate::service::RECORD_BYTES],
+        [0x01, 0x00]
+    );
 }
 
 #[test]
@@ -82,10 +104,7 @@ fn service_refusals_are_typed() {
         Service::new("/bin/x", 0).unwrap_err(),
         ServiceError::ZeroBudget
     );
-    assert_eq!(
-        Service::new("", 1).unwrap_err(),
-        ServiceError::BadPathLen
-    );
+    assert_eq!(Service::new("", 1).unwrap_err(), ServiceError::BadPathLen);
     // A cycle: two services each depending on the other.
     let mut t = Table::new();
     t.push(Service::with_deps("/bin/a", 1, &[1]).expect("a"))
@@ -130,14 +149,11 @@ fn manifest_serializes_the_canonical_amft_wire() {
     assert_eq!(out[6], 11); // "acme/widget".len()
     assert_eq!(&out[7..18], b"acme/widget");
     // version u32s at 18..30
-    assert_eq!(
-        u32::from_le_bytes([out[18], out[19], out[20], out[21]]),
-        1
-    );
+    assert_eq!(u32::from_le_bytes([out[18], out[19], out[20], out[21]]), 1);
     assert_eq!(n > 30, true); // the rest of the manifest follows
-    // The exact length is checked by the kernel-side twin test
-    // (tests/pkg_lane_cli.rs) against the real parser — here we pin
-    // the head shape only.
+                              // The exact length is checked by the kernel-side twin test
+                              // (tests/pkg_lane_cli.rs) against the real parser — here we pin
+                              // the head shape only.
 }
 
 #[test]

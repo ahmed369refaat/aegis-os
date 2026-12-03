@@ -239,8 +239,8 @@ mod tests {
         assert_eq!(translate_nr(13, false), Some(13));
         assert_eq!(translate_nr(63, false), Some(63));
         assert_eq!(translate_nr(256, false), Some(256)); // dies in normalize, not here
-        // R10-A: internal 40/41 pass through raw to the same arms
-        // (the K22 discipline — no legacy translation hijacks them).
+                                                         // R10-A: internal 40/41 pass through raw to the same arms
+                                                         // (the K22 discipline — no legacy translation hijacks them).
         assert_eq!(translate_nr(40, false), Some(40));
         assert_eq!(translate_nr(41, false), Some(41));
     }
@@ -1280,11 +1280,7 @@ mod exec {
     /// and copies out under the blessed SMAP window — the exact
     /// sys_uname discipline. The return is the byte length (Linux
     /// returns the same thing; the caller sized the buffer).
-    fn sys_getcwd(
-        run: &mut crate::sched::context::UserRun,
-        buf_va: u64,
-        buf_len: u64,
-    ) -> u64 {
+    fn sys_getcwd(run: &mut crate::sched::context::UserRun, buf_va: u64, buf_len: u64) -> u64 {
         if buf_len == 0 || buf_len > sysabi::MAX_READ as u64 {
             return (-EINVAL) as u64;
         }
@@ -2916,11 +2912,7 @@ mod exec {
     /// region) refuses the WHOLE copy with 0 — the caller answers
     /// EFAULT. The write never faults at CPL0, so the fault classifier
     /// can never bill it to the kernel (the halt path, ADR-0007).
-    fn copy_out_writable(
-        run: &mut crate::sched::context::UserRun,
-        buf: u64,
-        bytes: &[u8],
-    ) -> u64 {
+    fn copy_out_writable(run: &mut crate::sched::context::UserRun, buf: u64, bytes: &[u8]) -> u64 {
         // Borrow discipline: the present+user check reads `run`'s
         // tables immutably while the writability half needs `&mut`
         // (the CoW break repoints leaves). Two phases over the span —

@@ -57,11 +57,20 @@ pub(crate) fn etc_os_release_read(
         Ok(None) => {
             // The HONEST absent case: this image carries no vendor
             // layer (a lane's own fixture; a vendor's disk always has it).
-            line(out, &["[ETC ] no /etc directory on this image — no vendor layer mounted"]);
+            line(
+                out,
+                &["[ETC ] no /etc directory on this image — no vendor layer mounted"],
+            );
             return None;
         }
         Err(e) => {
-            line(out, &["[ETC ] root-dir walk refused (hostile dirent): ", err_name(&e)]);
+            line(
+                out,
+                &[
+                    "[ETC ] root-dir walk refused (hostile dirent): ",
+                    err_name(&e),
+                ],
+            );
             return None;
         }
     };
@@ -107,11 +116,17 @@ pub(crate) fn etc_os_release_read(
     let osr_ino = match aegis_os::ext2::find_dirent(sec, e_size, b"os-release") {
         Ok(Some(i)) => i,
         Ok(None) => {
-            line(out, &["[ETC ] /etc carries no os-release — no vendor layer mounted"]);
+            line(
+                out,
+                &["[ETC ] /etc carries no os-release — no vendor layer mounted"],
+            );
             return None;
         }
         Err(e) => {
-            line(out, &["[ETC ] etc walk refused (hostile dirent): ", err_name(&e)]);
+            line(
+                out,
+                &["[ETC ] etc walk refused (hostile dirent): ", err_name(&e)],
+            );
             return None;
         }
     };
@@ -119,7 +134,10 @@ pub(crate) fn etc_os_release_read(
     let o_byte = match sb.inode_byte(itable, osr_ino) {
         Ok(b) => b,
         Err(_) => {
-            line(out, &["[ETC ] os-release inode geometry refused — refusing"]);
+            line(
+                out,
+                &["[ETC ] os-release inode geometry refused — refusing"],
+            );
             return None;
         }
     };
@@ -143,7 +161,10 @@ pub(crate) fn etc_os_release_read(
     // 186 bytes is the fixture's bound (a one-block file: every real
     // os-release is; a vendor needing more gets the typed refusal).
     if n == 0 || n > OS_RELEASE_MAX {
-        line(out, &["[ETC ] os-release size outside the mount bound — refusing"]);
+        line(
+            out,
+            &["[ETC ] os-release size outside the mount bound — refusing"],
+        );
         return None;
     }
     if o_blk0 >= sb.blocks_count || !load(base + u64::from(o_blk0) * 2, sec) {
@@ -182,8 +203,7 @@ static mut OS_RELEASE: [u8; OS_RELEASE_MAX] = [0; OS_RELEASE_MAX];
 // is boot-time, IF=0, single-threaded — the static is the same
 // discipline the store below already carries.
 static mut OS_RELEASE_READ: [u8; OS_RELEASE_MAX] = [0; OS_RELEASE_MAX];
-static OS_RELEASE_LEN: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+static OS_RELEASE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Store the vendor bytes (write-once; a second caller is refused).
 // SAFETY: called once per boot, at IF=0 in the driver stack, before
@@ -935,7 +955,10 @@ pub(crate) fn ext2_over_ahci(
     // whatever the vendor shipped, never kernel-compiled identity.
     if let Some(bytes) = etc_os_release_read(out, &load, base, &sb, itable, &root, &mut sec) {
         if !os_release_store(&bytes) {
-            line(out, &["[ETC ] store refused the vendor bytes (already written?)"]);
+            line(
+                out,
+                &["[ETC ] store refused the vendor bytes (already written?)"],
+            );
         }
     }
 }
@@ -1357,7 +1380,10 @@ pub(crate) fn ext2_over_ramdisk(out: &mut dyn FnMut(&str), disk_start: u64, disk
     // the ISO lane's /etc/os-release ride the same store.
     if let Some(bytes) = etc_os_release_read(out, &load, base, &sb, itable, &root, &mut sec) {
         if !os_release_store(&bytes) {
-            line(out, &["[ETC ] store refused the vendor bytes (already written?)"]);
+            line(
+                out,
+                &["[ETC ] store refused the vendor bytes (already written?)"],
+            );
         }
     }
     line(

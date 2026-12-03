@@ -390,27 +390,42 @@ mod tests {
 pub(crate) fn product_console_arm(out: &mut dyn FnMut(&str)) {
     let inv = crate::pci::enumerate_bus0();
     let Some(dev) = inv.find_by(0x1234, 0x03) else {
-        line(out, &["[R8] product: no VGA — the serial stays the console"]);
+        line(
+            out,
+            &["[R8] product: no VGA — the serial stays the console"],
+        );
         return;
     };
     let Some(fb) = crate::pci::mem_bar_base(dev, 0) else {
-        line(out, &["[R8] product: VGA BAR0 unresolved — console not armed"]);
+        line(
+            out,
+            &["[R8] product: VGA BAR0 unresolved — console not armed"],
+        );
         return;
     };
     if !(0xC000_0000..0x1_0000_0000).contains(&fb) {
-        line(out, &["[R8] product: framebuffer outside the mapped window — console not armed"]);
+        line(
+            out,
+            &["[R8] product: framebuffer outside the mapped window — console not armed"],
+        );
         return;
     }
     crate::pci::enable_mem(dev);
     vbe_w(0x0004, 0x0000); // disable while reprogramming
-    vbe_w(0x0001, 640);     // XRES
-    vbe_w(0x0002, 480);     // YRES
-    vbe_w(0x0003, 32);      // BPP
-    vbe_w(0x0004, 0x0041);  // enable + LFB
+    vbe_w(0x0001, 640); // XRES
+    vbe_w(0x0002, 480); // YRES
+    vbe_w(0x0003, 32); // BPP
+    vbe_w(0x0004, 0x0041); // enable + LFB
     crate::drvstack::console::set_pending_fb(fb);
     if crate::drvstack::console::init_pending() {
-        line(out, &["[R8] product: text console live — the session mirrors to the window"]);
+        line(
+            out,
+            &["[R8] product: text console live — the session mirrors to the window"],
+        );
     } else {
-        line(out, &["[R8] product: console init refused — the serial stays the console"]);
+        line(
+            out,
+            &["[R8] product: console init refused — the serial stays the console"],
+        );
     }
 }

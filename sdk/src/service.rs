@@ -174,12 +174,13 @@ impl Table {
                 if placed[i] {
                     continue;
                 }
-                let ready = self.services[i].deps.iter().all(|&d| {
-                    d == NO_DEP
-                        || placed[usize::from(d)]
-                });
+                let ready = self.services[i]
+                    .deps
+                    .iter()
+                    .all(|&d| d == NO_DEP || placed[usize::from(d)]);
                 if ready {
-                    out.push(self.services[i]).map_err(|_| ServiceError::TableFull)?;
+                    out.push(self.services[i])
+                        .map_err(|_| ServiceError::TableFull)?;
                     placed[i] = true;
                     n += 1;
                     advanced = true;

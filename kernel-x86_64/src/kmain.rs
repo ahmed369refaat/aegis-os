@@ -1455,7 +1455,7 @@ pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
         ("/dev", 0o755),
         ("/proc", 0o755),
         ("/bin", 0o755),
-        ("/etc", 0o755),  // R10-C: the vendor layer's mount point
+        ("/etc", 0o755), // R10-C: the vendor layer's mount point
     ];
     let supervisor_ok = matches!(
         k.create_domain_with(13, aegis_os::profile::service_profile(), 0, 0, 0),
@@ -4976,7 +4976,6 @@ pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
         }
     }
 
-
     // R11 (ADR-0071): the vendor layer's /etc mounts on EVERY lane —
     // the distro-construction protocol is the machine's identity, not
     // the product lane's privilege. The verify lane's shell session
@@ -6191,15 +6190,28 @@ fn product_runtime<const N: usize>(
         match k.install_vendor_file("/etc/os-release", bytes) {
             Ok(()) => {
                 let mut b = [0u8; 20];
-                line(&mut out, &["[ETC ] /etc/os-release: ", strutil::dec(bytes.len() as u64, &mut b), " vendor bytes installed — the company's construction mounted"]);
+                line(
+                    &mut out,
+                    &[
+                        "[ETC ] /etc/os-release: ",
+                        strutil::dec(bytes.len() as u64, &mut b),
+                        " vendor bytes installed — the company's construction mounted",
+                    ],
+                );
             }
             Err(_) => {
-                line(&mut out, &["[ETC ] /etc/os-release: the VFS refused the install — halting"]);
+                line(
+                    &mut out,
+                    &["[ETC ] /etc/os-release: the VFS refused the install — halting"],
+                );
                 hw::halt_forever();
             }
         }
     } else {
-        line(&mut out, &["[ETC ] no vendor /etc on this disk — the plain kernel image"]);
+        line(
+            &mut out,
+            &["[ETC ] no vendor /etc on this disk — the plain kernel image"],
+        );
     }
     // R8 (the product GUI): arm the text console BEFORE PID 1 spawns,
     // so every line of the session (the supervisor's own marker, the

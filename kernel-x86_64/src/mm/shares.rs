@@ -272,13 +272,20 @@ mod tests {
         let mut space = AddressSpace::new(8);
         let b = 0x20_0000u64;
         parent
-            .map_region(&mut space, b, PAGE_SIZE, MemFlags::READ | MemFlags::WRITE, &mut src)
+            .map_region(
+                &mut space,
+                b,
+                PAGE_SIZE,
+                MemFlags::READ | MemFlags::WRITE,
+                &mut src,
+            )
             .unwrap();
 
         // The shares window covers the slab.
-        let mut shares = aegis_os::frame_share::FrameShares::<{
-            crate::frames::KERNEL_POOL_FRAMES,
-        }>::new(base, 4096);
+        let mut shares =
+            aegis_os::frame_share::FrameShares::<{ crate::frames::KERNEL_POOL_FRAMES }>::new(
+                base, 4096,
+            );
 
         let child = parent.clone_for_fork(&mut src, &mut shares, 1).unwrap();
 
@@ -302,7 +309,10 @@ mod tests {
         assert!(ensure_page_writable(&mut run, b));
         // After: the leaf is writable (a private copy or a promote).
         let after = run.tables.pte_of(b).unwrap();
-        assert!(after & crate::mm::pte::PTE_W != 0, "the page serves writes now");
+        assert!(
+            after & crate::mm::pte::PTE_W != 0,
+            "the page serves writes now"
+        );
 
         // Isolation: the parent's own PTE is untouched by the child's
         // break (a Promote touches only the child's tables; a Copy
