@@ -1,0 +1,10 @@
+# P1-1 (the security round): `cargo test` runs the policy-core
+# Kernel on the HOST, and the Kernel structure (ADR-0026 sync-IPC
+# transaction tests, the either-contract exec-plan recursion) needs
+# more than the default 2 MiB test-thread stack. One documented,
+# checkout-carried default instead of an environment variable every
+# contributor must remember (it failed live on this lane: the clean
+# clone crashed with "fatal runtime error: stack overflow" until
+# RUST_MIN_STACK=16 MiB was exported by hand).
+[env]
+RUST_MIN_STACK = "16777216"

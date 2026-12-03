@@ -51,7 +51,28 @@ pub const EXEC_SH_ELF: &[u8] = include_bytes!("../blob/ring3-sh.bin");
 /// every build (`scripts/check-pkg-image.py`) and carried in the
 /// kernel's SECOND 2 MiB leaf (PA 4..6 MiB): the image that outgrew
 /// the single-leaf kernel.
+// P1-1 (the security round): the /bin/pkg manager image is a
+// boot.sh step [0d] artifact — `cargo test` on a fresh clone must not
+// need it. Host-test builds get a LOUD 1-page stub (its image id is
+// distinct, so no exec-policy declared for the real image ever
+// matches it — and the stub's plan fails the cage check anyway);
+// every non-test build still requires the REAL image at compile
+// time: include_bytes! stays in the cfg(not(test)) arm, so the
+// bare-metal build fails LOUDLY if boot.sh step [0d] was skipped.
+#[cfg(not(test))]
 pub const EXEC_PKG_ELF: &[u8] = include_bytes!("../blob/pkg.bin");
+#[cfg(test)]
+pub const EXEC_PKG_ELF: &[u8] = &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+#[cfg(test)]
+const PKG_STUB_MARKER: &str =
+    "TEST-ONLY stub: EXEC_PKG_ELF is NOT the real /bin/pkg image (build it with ./boot.sh or scripts/build-host-fixtures.sh)";
+#[cfg(test)]
+const _: () = {
+    // The marker string must stay findable in the crate (grep-able in
+    // test binaries) — a debug_assert keeps the constant alive without
+    // a runtime cost.
+    debug_assert!(!PKG_STUB_MARKER.is_empty());
+};
 
 /// One compiled-in executable: where execve finds it, its bytes, and
 /// the layout it was linked for.
@@ -371,7 +392,11 @@ mod n2_tests {
     #[test]
     fn the_real_registry_images_pass_their_own_spawn_footprints() {
         use crate::mm::user_layout::CANONICAL;
-        for entry in REGISTRY {
+        // P1-1: the /bin/pkg entry is the loud TEST-ONLY stub in host
+        // builds — its cage/quota proof belongs to the boot lane that
+        // has the REAL image (boot.sh greps it); skipping it here is
+        // not a coverage hole, it is the documented split.
+        for entry in REGISTRY.iter().filter(|e| e.path != "/bin/pkg") {
             let plan = aegis_os::elf::build_exec_plan(entry.image)
                 .unwrap_or_else(|e| panic!("{} must be a loadable ELF: {e:?}", entry.path));
             assert!(
