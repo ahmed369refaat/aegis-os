@@ -2151,10 +2151,28 @@ mod exec {
         val: u64,
         region: u64,
     ) -> u64 {
+        // P1-4 (ADR-0076): the reply's STATUS rides R10 — the arg4
+        // register whose frame slot the naked entry restores before
+        // SYSRET. RAX carries ONLY the value (an all-ones register
+        // read is DATA again, indistinguishable from refusal no
+        // longer). Status: 0 = served, 1 = refused (the arm's own
+        // guards and the core's refusals both answer 1).
+        use crate::arch::syscall_entry::write_frame_word;
+        use crate::arch::syscall_frame::OFF_R10;
         if op > 1 || len > 8 || region > 3 {
+            write_frame_word(OFF_R10, 1);
             return u64::MAX;
         }
-        crate::ipc_mmio::devreg_serve(run.domain, region as u8, op as u8, off, len as u8, val)
+        let (status, value) = crate::ipc_mmio::devreg_serve_status(
+            run.domain,
+            region as u8,
+            op as u8,
+            off,
+            len as u8,
+            val,
+        );
+        write_frame_word(OFF_R10, status);
+        value
     }
 
     fn sys_ipc_send(run: &mut crate::sched::context::UserRun, channel: u64, len: u64) -> u64 {

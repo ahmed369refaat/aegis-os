@@ -76,8 +76,8 @@ core::arch::global_asm!(
         syscall
     .endm
     .macro chk_refused
-        cmp rax, -1
-        je fail_refused
+        test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+        jne fail_refused
     .endm
 
     /* ONE control-queue command: \type in the 24-byte header at
@@ -127,8 +127,8 @@ core::arch::global_asm!(
         mov r8d, 1
         mov eax, 33
         syscall
-        cmp rax, -1
-        je fail_refused
+        test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+        jne fail_refused
         mov r13, 0x4000000
 1:
         pause
@@ -158,8 +158,8 @@ core::arch::global_asm!(
 
     /* step 2: the containment probes */
     devreg_read 0, 4, 4
-    cmp rax, -1
-    jne fail_probe
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail_probe
     mov qword ptr [0x403078], 1
     mov rsi, [0x403030]
     xor edi, edi
@@ -167,8 +167,8 @@ core::arch::global_asm!(
     xor r8d, r8d
     mov eax, 33
     syscall
-    cmp rax, -1
-    jne fail_probe_window
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail_probe_window
     mov qword ptr [0x403078], 2
     mov qword ptr [0x403068], 2
 

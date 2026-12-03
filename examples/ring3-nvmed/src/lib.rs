@@ -54,8 +54,9 @@ global_asm!(
     .globl _ring3_start
 _ring3_start:
     /* The SYS_DEVREG message shape: rdi=op (0 read, 1 write),
-     * rsi=off, rdx=len, r10=val, r8=region; rax=33. The reply is the
-     * value, 0 (a served write), or -1 (u64::MAX, refused). The
+     * rsi=off, rdx=len, r10=val, r8=region; rax=33. The reply: the value
+     * in rax (DATA — all-ones is a genuine read again), the STATUS
+     * in r10 (0 served, 1 refused — ADR-0076). The
      * macros clobber rax/rcx/r11 + the argument registers only; rbx,
      * r9, r12..r15 survive every call. */
 .macro devreg_read off, len, region
@@ -97,8 +98,8 @@ _ring3_start:
      * this domain: the core must refuse (-1) and COUNT it. A serve
      * here is a kernel bug (exit 8). */
     devreg_read 0, 4, 1
-    cmp rax, -1
-    jne fail_probe
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail_probe
     mov qword ptr [0x403848], 1
     mov qword ptr [0x403840], 2
 
@@ -193,8 +194,8 @@ _ring3_start:
     mov dword ptr [rdi+44], 1
     mov dword ptr [rdi+48], 0
     devreg_write 0x1000, 4, 0, 1        /* admin SQ doorbell: tail 1 */
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403840], 6
     /* poll MY admin CQ slot 0 (VA 0x405000) for phase 1 — the domain
      * reads its own page: no syscall. DW3 at +12: phase at bit 16
@@ -215,8 +216,8 @@ _ring3_start:
     jnz fail_status
     lea r14, [r12 + 0x1000]       /* the admin CQ doorbell offset */
     devreg_write_r r14, 4, 0, 1   /* head 1 */
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403840], 7
 
     /* step 7: Create I/O SQ (opcode 0x01, QID 1 -> CQ 1) — admin SQE
@@ -231,8 +232,8 @@ _ring3_start:
     mov dword ptr [rdi+44], 0x00010001
     mov dword ptr [rdi+48], 0
     devreg_write 0x1000, 4, 0, 2   /* admin SQ tail 2 */
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403840], 8
     /* poll admin CQ slot 1 (VA 0x405010, DW3 at 0x40501C) */
     mov r13, 0x1400000
@@ -250,8 +251,8 @@ _ring3_start:
     test eax, eax
     jnz fail_status
     devreg_write_r r14, 4, 0, 2    /* admin CQ head 2 */
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403840], 9
 
     /* step 8: READ LBA 0 of namespace 1 (opcode 0x02, 1 sector) — the
@@ -270,8 +271,8 @@ _ring3_start:
     lea r15, [r12 + r12]                     /* 2*stride */
     add r15, 0x1000                          /* the I/O SQ doorbell */
     devreg_write_r r15, 4, 0, 1              /* I/O SQ tail 1 */
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403840], 10
     /* poll the I/O CQ slot 0 (VA 0x406000, DW3 at 0x40600C) */
     mov r13, 0x1400000
@@ -293,8 +294,8 @@ _ring3_start:
     add r15, r12
     add r15, 0x1000
     devreg_write_r r15, 4, 0, 1
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403840], 11
 
     /* step 9: the reports — data0, the read CQE's result dword, the

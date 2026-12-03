@@ -154,8 +154,8 @@ _ring3_start:
     cmp eax, 15
     jne fail_status
     devreg_write r12, 2, 1, 0         /* kick queue 0 (the RX post) */
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403058], 8       /* progress: DRIVER_OK + RX posted */
 
     /* ── the TX: desc 0 = 12 hdr + 290 DISCOVER (kernel-seeded),
@@ -169,8 +169,8 @@ _ring3_start:
     mov word ptr [0x4030F2], 1        /* avail1.idx */
     mov word ptr [0x4030F4], 0        /* avail1.ring[0] */
     devreg_write r13, 2, 1, 1         /* THE KICK: queue index 1 */
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403058], 9       /* progress: DISCOVER kicked */
 
     /* ── the TX completion poll (bounded) ── */

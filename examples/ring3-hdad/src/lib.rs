@@ -91,8 +91,9 @@ global_asm!(
     .globl _ring3_start
 _ring3_start:
     /* The SYS_DEVREG message shape: rdi=op (0 read, 1 write),
-     * rsi=off, rdx=len, r10=val, r8=region; rax=33. The reply is the
-     * value, 0 (a served write), or -1 (u64::MAX, refused). The
+     * rsi=off, rdx=len, r10=val, r8=region; rax=33. The reply: the value
+     * in rax (DATA — all-ones is a genuine read again), the STATUS
+     * in r10 (0 served, 1 refused — ADR-0076). The
      * macros clobber rax/rcx/r11 + the argument registers only; rbx,
      * r9, r12..r15 survive every call. */
 .macro devreg_read off, len, region
@@ -113,8 +114,8 @@ _ring3_start:
     syscall
 .endm
 .macro chk_refused
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
 .endm
     /* ONE codec verb through the CORB/RIRB pair. r15 = the verbs issued
      * so far — the CORB write pointer AND (once answered) the RIRB
@@ -150,8 +151,8 @@ _ring3_start:
      * the registered BAR0 window: refused AND counted. A serve on either
      * is a kernel bug (exit 8 / 15). */
     devreg_read 0, 4, 1
-    cmp rax, -1
-    jne fail_probe
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail_probe
     mov qword ptr [0x4038A0], 1
     mov rsi, [0x403818]
     xor edi, edi
@@ -159,8 +160,8 @@ _ring3_start:
     mov r8d, 0
     mov eax, 33
     syscall
-    cmp rax, -1
-    jne fail_probe_window
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail_probe_window
     mov qword ptr [0x4038A0], 2
     mov qword ptr [0x403890], 2
 

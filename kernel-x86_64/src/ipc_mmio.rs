@@ -341,15 +341,29 @@ pub(crate) fn unregister_domain(domain: u32) -> (u64, u64) {
     (served, refused)
 }
 
-/// The `SYS_DEVREG` serve path: route `(domain, region)` to its core
-/// and perform one window-checked access. `op`: 0 = read, 1 = write.
-/// Returns the read value, or 0 for a served write; [`u64::MAX`] for
-/// every refusal (unknown domain/region, bad width, out-of-window, or
-/// the refusal ladder having closed the channel).
-pub(crate) fn devreg_serve(domain: u32, region: u8, op: u8, off: u64, len: u8, val: u64) -> u64 {
+/// The `SYS_DEVREG` serve path — the STATUS-SPLIT core (P1-4,
+/// ADR-0076): route `(domain, region)` to its core and perform one
+/// window-checked access. `op`: 0 = read, 1 = write.
+/// Returns `(status, value)`: `status` 0 = served (value = the read
+/// result, or 0 for a served write), `status` 1 = refused (value
+/// u64::MAX — kept for the OLD single-word view's shape, never to be
+/// read as data again). The split exists because a genuine all-ones
+/// register read ("device removed" — real hardware's float value, and
+/// what QEMU models on hot-unplug) is DATA, and the old contract could
+/// not tell it from a refusal.
+pub(crate) fn devreg_serve_status(
+    domain: u32,
+    region: u8,
+    op: u8,
+    off: u64,
+    len: u8,
+    val: u64,
+) -> (u64, u64) {
     const REFUSED: u64 = u64::MAX;
+    const OK: u64 = 0;
+    let refuse = |v: u64| (1u64, v);
     if region > 3 {
-        return REFUSED;
+        return refuse(REFUSED);
     }
     let mut slot: Option<&RegSlot> = None;
     for s in REGISTRY.iter() {
@@ -360,33 +374,37 @@ pub(crate) fn devreg_serve(domain: u32, region: u8, op: u8, off: u64, len: u8, v
         }
     }
     let Some(s) = slot else {
-        return REFUSED; // no core: the domain holds no such grant
+        return refuse(REFUSED); // no core: the domain holds no such grant
     };
     let refused = s.refused.load(Ordering::Relaxed);
     if refused >= REFUSAL_LADDER {
         // The ladder: the core has stopped serving this channel. The
         // refusal still counts (loudly, monotonically).
         s.refused.store(refused + 1, Ordering::Relaxed);
-        return REFUSED;
+        return refuse(REFUSED);
     }
     if !matches!(op, 0 | 1) || !matches!(len, 1 | 2 | 4 | 8) {
         s.refused.fetch_add(1, Ordering::Relaxed);
-        return REFUSED;
+        return refuse(REFUSED);
     }
     let win = match MmioWindow::new(
         s.base.load(Ordering::Acquire),
         s.len.load(Ordering::Acquire),
     ) {
         Some(w) => w,
-        None => return REFUSED, // cannot happen (registered validated)
+        None => return refuse(REFUSED), // cannot happen (registered validated)
     };
     if !win.contains(off, u64::from(len)) {
         s.refused.fetch_add(1, Ordering::Relaxed);
-        return REFUSED;
+        return refuse(REFUSED);
     }
     let device = crate::mmio::BarMmio::new(win.base(), win.len())
         .expect("register_core validated this pair");
     let pa = win.pa(off).expect("contains checked");
+    let served = |v: u64| {
+        s.served.fetch_add(1, Ordering::Relaxed);
+        (OK, v)
+    };
     match (op, len) {
         (0, 1) => {
             // the byte read: the containing dword, one byte selected —
@@ -396,43 +414,39 @@ pub(crate) fn devreg_serve(domain: u32, region: u8, op: u8, off: u64, len: u8, v
                 win.pa(aligned)
                     .expect("contains checked the containing dword"),
             );
-            s.served.fetch_add(1, Ordering::Relaxed);
-            u64::from((d >> (8 * (off & 3))) as u8)
+            served(u64::from((d >> (8 * (off & 3))) as u8))
         }
-        (0, 2) => {
-            s.served.fetch_add(1, Ordering::Relaxed);
-            u64::from(device.volatile_read16(pa))
-        }
-        (0, 4) => {
-            s.served.fetch_add(1, Ordering::Relaxed);
-            u64::from(device.volatile_read32(pa))
-        }
-        (0, 8) => {
-            s.served.fetch_add(1, Ordering::Relaxed);
-            device.volatile_read64(pa)
-        }
+        (0, 2) => served(u64::from(device.volatile_read16(pa))),
+        (0, 4) => served(u64::from(device.volatile_read32(pa))),
+        (0, 8) => served(device.volatile_read64(pa)),
         (1, 2) => {
             device.volatile_write16(pa, val as u16);
-            s.served.fetch_add(1, Ordering::Relaxed);
-            0
+            served(0)
         }
         (1, 4) => {
             device.volatile_write32(pa, val as u32);
-            s.served.fetch_add(1, Ordering::Relaxed);
-            0
+            served(0)
         }
         (1, 8) => {
             device.volatile_write64(pa, val);
-            s.served.fetch_add(1, Ordering::Relaxed);
-            0
+            served(0)
         }
         // 1-byte writes and unknown ops: refused above by the width
         // gate (len 1 with op 1 falls through here dead).
         _ => {
             s.refused.fetch_add(1, Ordering::Relaxed);
-            REFUSED
+            refuse(REFUSED)
         }
     }
+}
+
+/// The single-word compat view (P1-4): what the OLD contract showed —
+/// the value when served, u64::MAX when refused. Kept for the
+/// in-crate callers and the existing tests; the SYS_DEVREG ARM now
+/// uses the status split (see ADR-0076) — this is NOT the wire
+/// contract anymore, just the same crate's convenience.
+pub(crate) fn devreg_serve(domain: u32, region: u8, op: u8, off: u64, len: u8, val: u64) -> u64 {
+    devreg_serve_status(domain, region, op, off, len, val).1
 }
 
 /// The domain's aggregate core counters — the monitor feed.
@@ -747,6 +761,50 @@ mod tests {
             0xAAAA_BBBB_CCCC_DDDD
         );
         assert_eq!(unregister_domain(8), (2, 0));
+        reset_registry_for_tests();
+        drop(phys);
+    }
+
+    /// P1-4: a genuine ALL-ONES register read is SERVED data, not a
+    /// refusal. The old single-word reply could not tell them apart
+    /// (both u64::MAX — the classic "device removed" ambiguity); the
+    /// new `devreg_serve_status` returns (status, value) and the
+    /// status must say SERVED.
+    #[test]
+    fn a_genuine_all_ones_read_is_served_not_refused() {
+        reset_registry_for_tests();
+        let phys = FakePhys::new(2);
+        let base = phys.pa(0);
+        assert!(register_core(7, 0, base, 0x100));
+        // all-ones INTO the device, then read back: data, not refusal
+        assert_eq!(devreg_serve(7, 0, 1, 0x30, 8, u64::MAX), 0);
+        let (status, value) = devreg_serve_status(7, 0, 0, 0x30, 8, 0);
+        assert_eq!(status, 0, "an all-ones register read is SERVED data");
+        assert_eq!(value, u64::MAX, "the value round-trips as DATA");
+        // the old single-word view agrees on the value (the byte the
+        // ring-3 drivers keep reading today)
+        assert_eq!(devreg_serve(7, 0, 0, 0x30, 8, 0), u64::MAX);
+        reset_registry_for_tests();
+        drop(phys);
+    }
+
+    /// P1-4: every refusal carries status 1 through the new view,
+    /// and the monitor's counters are unchanged by the split.
+    #[test]
+    fn refusals_carry_status_one_and_keep_their_counts() {
+        reset_registry_for_tests();
+        let phys = FakePhys::new(2);
+        let base = phys.pa(0);
+        assert!(register_core(7, 0, base, 0x100));
+        assert_eq!(devreg_serve_status(9, 0, 0, 0, 4, 0).0, 1, "unknown domain");
+        assert_eq!(devreg_serve_status(7, 1, 0, 0, 4, 0).0, 1, "unknown region");
+        assert_eq!(devreg_serve_status(7, 0, 0, 0, 3, 0).0, 1, "bad width");
+        assert_eq!(devreg_serve_status(7, 0, 0, 0x100, 4, 0).0, 1, "out of window");
+        // unknown-domain and unknown-REGION refusals have no core to
+        // count on (no slot exists) — the monitor counts what reached
+        // a core: bad width + out-of-window = 2.
+        assert_eq!(core_counters(7), (0, 2), "refusals that reached a core counted");
+        assert_eq!(devreg_serve_status(7, 0, 1, 0x30, 2, 0xBEEF), (0, 0), "a served write");
         reset_registry_for_tests();
         drop(phys);
     }

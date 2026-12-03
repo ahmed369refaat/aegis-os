@@ -32,24 +32,24 @@ _ring3_start:
     /* Four hostile reads: offsets far outside the granted window —
      * the core refuses each one (counted: the monitor feed). */
     devreg_read 0x10000, 4, 3
-    cmp rax, -1
-    jne fail
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail
     devreg_read 0x10000, 4, 3
-    cmp rax, -1
-    jne fail
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail
     devreg_read 0x10000, 4, 3
-    cmp rax, -1
-    jne fail
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail
     devreg_read 0x10000, 4, 3
-    cmp rax, -1
-    jne fail
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail
 
     /* The fourth refusal tripped the ladder — the channel is CLOSED.
      * The proof: a LEGAL offset (the config's first dword) now
      * refuses too — the ladder check runs before the window check. */
     devreg_read 0, 4, 3
-    cmp rax, -1
-    jne fail
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    je fail
 
     /* Report: every hostile message refused, the closure confirmed. */
     mov qword ptr [0x403000], 5

@@ -158,8 +158,8 @@ _ring3_start:
      * notify slot, a 2-byte write (iowrite16, ADR-0016). A refusal
      * here is fatal and loud. */
     devreg_write r12, 2, 1, 0
-    cmp rax, -1
-    je fail_refused
+    test r10, 1          /* P1-4: STATUS rides r10; rax is DATA */
+    jne fail_refused
     mov qword ptr [0x403040], 8              /* progress: kicked */
 
     /* step 10: the bounded used-ring poll (20M iterations — the
