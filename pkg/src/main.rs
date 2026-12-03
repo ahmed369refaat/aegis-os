@@ -19,6 +19,9 @@
 // is a normal std binary (the library keeps its own no_std gate)
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
+// P1-3: unsafe exists in this file — every block must carry its
+// SAFETY text or the build dies here instead of in review.
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 // ── host build ──
 

@@ -33,6 +33,10 @@
 //! pinned on both sides by `drvstack/tcpip.rs` and this module's
 //! `repr(C)` order.
 #![no_std]
+// P1-3: unsafe exists in this crate (the config/report volatile
+// shims) — every block must carry its SAFETY text or the build dies
+// here instead of in review.
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use aegis_os::netsock::{self, BrokerQueue, Rep, Stage, Step, MAX_CLIENTS, OP_DONE};
 use aegis_os::netstack::{Entropy, IfCfg, MacAddr, NetStack};
@@ -187,6 +191,10 @@ static REPORT_PLACEHOLDER: Report = Report::EMPTY;
 /// fully inside one mapped page; the kernel wrote every field before
 /// the first instruction of this image ran (the spawn path's patch).
 fn read_config() -> Config {
+    // SAFETY: this image's own data segment, aligned and fully
+    // inside one mapped page; the kernel wrote every field before
+    // the first instruction of this image ran (the spawn path's
+    // patch). One volatile load, read-only for the image's life.
     unsafe { core::ptr::read_volatile(svc::CONFIG_VA as *const Config) }
 }
 
@@ -195,6 +203,8 @@ fn read_config() -> Config {
 /// SAFETY: same page, same ownership; written once at exit, after
 /// every other use of the service state has ended.
 fn write_report(rep: &Report) {
+    // SAFETY: same page, same ownership; written once at exit,
+    // after every other use of the service state has ended.
     unsafe { core::ptr::write_volatile(svc::REPORT_VA as *mut Report, *rep) }
 }
 

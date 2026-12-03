@@ -16,11 +16,16 @@ use crate::chacha;
 use crate::poly1305;
 use aegis_pkg::crypto::ct_eq;
 
-/// The MAC window cap (aad + ct + padding + lengths). TLS 1.3
-/// records are ≤ 2^14+overhead on the wire; this stack's callers cap
-/// frames at RECORD_CAP (2048) — the window covers that with the
-/// header, type byte, tag, and length encoding.
-pub const MAC_WINDOW: usize = 2084;
+/// The MAC window cap (aad + ct + padding + lengths) — ADR-0075:
+/// raised from 2084 to cover RFC 8446's OWN record ceiling (2^14
+/// content bytes plus the type byte, the 16-byte tag, the 5-byte
+/// AAD, padding, and the 16 length bytes), so a peer sending a
+/// full-size 16 KiB record INTEROPERATES instead of being refused
+/// by our internal buffer. Still a hard, typed bound: one byte
+/// past the ceiling is `Err(())` (the `beyond_the_ceiling` test
+/// pins it) — the window is raised, not removed. One static buffer
+/// in the no-alloc crate, reused by every seal/open.
+pub const MAC_WINDOW: usize = 16416;
 
 /// Seal into `out` (needs pt.len() + 16 bytes): writes the ciphertext
 /// then the 16-byte tag. `Err(())` = output too small or the MAC

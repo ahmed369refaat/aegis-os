@@ -71,6 +71,10 @@
 //! encrypted request, and the encrypted echo back.
 
 #![cfg_attr(not(test), no_std)]
+// P1-3: the crate claims zero unsafe — forbid() makes the claim a
+// compile-time gate (a future unsafe block fails the build instead of
+// waiting for review).
+#![forbid(unsafe_code)]
 // The crypto kernels index fixed limb arrays by design (the limb IS
 // the data's shape); the unit `Err(())` is deliberate — a refusal
 // with no payload to leak (the loud *typing* lives one layer up, in

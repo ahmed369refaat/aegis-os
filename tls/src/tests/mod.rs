@@ -292,6 +292,7 @@ use std::net::TcpStream;
 use std::process::{Child, Command};
 
 pub(crate) mod low_order;
+pub(crate) mod mac_window;
 
 const PIN: [u8; 32] = hex("336a06e3f7a9c210adc95dcbeddb980f002585d937bde4ca3defb7e7fe816fc0");
 pub(crate) const CLIENT_PRIVATE: [u8; 32] =
