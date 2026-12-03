@@ -957,7 +957,10 @@ if [ "$MODE" = "verify" ]; then
   # binary where its modules live (the toolchain's lib dir).
   export QEMU_MODULE_DIR="${LD_LIBRARY_PATH%%:*}/qemu"
   [ -d "$QEMU_MODULE_DIR" ] || export QEMU_MODULE_DIR=/home/z/my-project/tools/qemu-root/usr/lib/x86_64-linux-gnu/qemu
-  QEMU_TIMEOUT=60
+  # R12: the base verify lane's own walk grew past 60 s (the M3 init
+  # session + the E1-2/E2-3/E4-1 supervisor rounds ride after [SH] up);
+  # the same room the q35/ir/smp lanes already get.
+  QEMU_TIMEOUT=600
   if [ "${1:-}" = "--verify-q35" ]; then
     QEMU_TIMEOUT=600
     rm -f /tmp/qmp.sock /tmp/screen.ppm

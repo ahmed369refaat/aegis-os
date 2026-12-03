@@ -545,7 +545,7 @@ mod exec {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
-        if wrote == 0 {
+        if wrote == 0 && !frame.is_empty() {
             // The frame could not land (a read-only target — a blown
             // stack's twin): the signal stays pending, the image is
             // untouched, and the domain's own next fault is the loud
@@ -979,7 +979,7 @@ mod exec {
                     crate::hw::clac();
                 }
                 IN_USER_COPY.store(false, Ordering::SeqCst);
-                if wrote == 0 {
+                if wrote == 0 && !kbuf.is_empty() {
                     return (-EFAULT) as u64;
                 }
                 wrote
@@ -1080,7 +1080,7 @@ mod exec {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
-        if wrote == 0 {
+        if wrote == 0 && !kbuf[..n].is_empty() {
             if let Some(k) = context::kernel_mut() {
                 let _ = k.report_fault(run.domain);
             }
@@ -1170,7 +1170,7 @@ mod exec {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
-        if wrote == 0 {
+        if wrote == 0 && !out.is_empty() {
             return (-EFAULT) as u64;
         }
         0
@@ -1215,7 +1215,7 @@ mod exec {
                     crate::hw::clac();
                 }
                 IN_USER_COPY.store(false, Ordering::SeqCst);
-                if wrote == 0 {
+                if wrote == 0 && !kbuf[..n].is_empty() {
                     if let Some(k) = context::kernel_mut() {
                         let _ = k.report_fault(run.domain);
                     }
@@ -1316,7 +1316,7 @@ mod exec {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
-        if wrote == 0 {
+        if wrote == 0 && !scratch[..n].is_empty() {
             let _ = context::kernel_mut().map(|k| k.report_fault(run.domain));
             return (-EFAULT) as u64;
         }
@@ -1429,7 +1429,7 @@ mod exec {
             crate::hw::clac();
         }
         IN_USER_COPY.store(false, Ordering::SeqCst);
-        if wrote == 0 {
+        if wrote == 0 && !out.is_empty() {
             let _ = context::kernel_mut().map(|k| k.report_fault(run.domain));
             return (-EFAULT) as u64;
         }
@@ -2100,7 +2100,7 @@ mod exec {
                         crate::hw::clac();
                     }
                     IN_USER_COPY.store(false, Ordering::SeqCst);
-                    if wrote == 0 {
+                    if wrote == 0 && !word.is_empty() {
                         // The wstatus could not land (read-only target):
                         // the child is still reaped (the state transition
                         // already ran), Linux's wait4(2) answers EFAULT.
@@ -2458,7 +2458,7 @@ mod exec {
                     crate::hw::clac();
                 }
                 IN_USER_COPY.store(false, Ordering::SeqCst);
-                if wrote == 0 {
+                if wrote == 0 && !kbuf[..n].is_empty() {
                     if let Some(k) = context::kernel_mut() {
                         let _ = k.report_fault(run.domain);
                     }
@@ -2730,7 +2730,7 @@ mod exec {
                     crate::hw::clac();
                 }
                 IN_USER_COPY.store(false, Ordering::SeqCst);
-                if wrote == 0 {
+                if wrote == 0 && !kbuf[..n].is_empty() {
                     let _ = k.report_fault(run.domain);
                     return (-EFAULT) as u64;
                 }

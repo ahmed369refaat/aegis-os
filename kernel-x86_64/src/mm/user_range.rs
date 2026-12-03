@@ -142,6 +142,12 @@ pub fn copy_out_bytes(buf: u64, bytes: &[u8], write: &dyn Fn(u64, u8)) -> u64 {
 /// All-or-nothing is the Linux put_user discipline: a partial copy
 /// into a later read-only page would leave torn data in memory the
 /// program may then read — better to write nothing at all.
+///
+/// An EMPTY copy is not a refusal: a zero-byte read at EOF is a legal
+/// syscall answer (Count(0)), so it reports success (0 bytes written,
+/// same return value — the callers distinguish "wrote 0 of 0" from
+/// "refused" by checking `bytes.is_empty()` themselves only when the
+/// distinction matters).
 pub fn copy_out_writable(
     buf: u64,
     bytes: &[u8],
@@ -153,6 +159,10 @@ pub fn copy_out_writable(
 ) -> u64 {
     let len = bytes.len() as u64;
     if len == 0 {
+        // Not a failure: an empty payload cannot be refused — the
+        // buffer may be anything (even null). Callers that need to
+        // validate an empty range do it in validate_user_range
+        // before the copy, as every syscall arm already does.
         return 0;
     }
     // The span must be in the user half before anything is touched.
