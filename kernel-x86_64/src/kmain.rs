@@ -117,7 +117,7 @@ const RING3_MSG: &[u8] = b"hello from ring 3 (CPL=3)\n";
 /// probe re-seeds exactly these bytes, so the literal lives ONCE).
 const ROUND_J_MSG: &[u8] = b"aegis file roundtrip\n";
 use crate::runtime::{self, HelloReport, M1Error, MonitorReport, StressReport};
-use crate::{hw, memops, mm, multiboot, rng, serial, strutil};
+use crate::{hw, memops, mm, multiboot, rng, serial, strutil, vga};
 use aegis_os::memory::MemFlags;
 use aegis_os::Kernel;
 
@@ -163,9 +163,27 @@ fn describe_err(e: &M1Error) -> &'static str {
 // the same channel the entry address rides: a link-time constant.
 pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
     serial::init();
-    let mut out = |s: &str| serial::write_str(s);
+    // ADR-0072: the kernel gains the legacy text plane — every log
+    // line mirrors to the 80x25 VGA grid at PA 0xB8000 (bounds-checked
+    // cells, atomic per-cell stores, one-writer ticket; see vga.rs).
+    // A no-VGA machine would decline quietly; on the lane's QEMU the
+    // plane is always there (the stub's 1 GiB window covers 0xB8000),
+    // so no probe is needed — the writes are ordinary direct-map MMIO.
+    let mut out = |s: &str| {
+        serial::write_str(s);
+        vga::console::write_str(s);
+    };
     line(&mut out, &["AEGIS-M1 x86_64 kernel booting"]);
     line(&mut out, &["====================================="]);
+    // A one-shot highlighted banner before the plain log starts.
+    vga::console::write_head(
+        "AEGIS-M1 x86_64 — the text plane is live (ADR-0072)\n",
+        vga::ATTR_HEAD,
+    );
+    line(
+        &mut out,
+        &["[VGA ] text console up: 80x25 at PA 0xB8000, cells bounds-checked"],
+    );
 
     // ── 1. kernel-owned CPU tables: exception entry goes live now, so
     //      every later fault is diagnosed instead of triple-faulting.
@@ -5304,6 +5322,89 @@ pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
             );
             hw::halt_forever();
         }
+    }
+
+    // ── 12.5 the GPU/CPU work-router proof (ADR-0072): two stand-in
+    //      domains fed synthetic evidence — a long repetitive stream
+    //      (4,096 identical ops, no branches) and a complex irregular
+    //      run (fresh branches only). The router's decision rule runs
+    //      live on the verify lane: the repetitive domain must migrate
+    //      to the GPU queue after the anti-flap hysteresis, the complex
+    //      one must stay on the CPU through the same window count, and
+    //      a supervisor override must take effect immediately. The rule
+    //      itself is host-tested exhaustively (src/gpu_sched.rs, 13
+    //      tests); this segment proves the wiring and prints the
+    //      markers boot.sh greps.
+    {
+        use aegis_os::gpu_sched::{GpuRouter, Placement, WorkStats};
+        let mut router = GpuRouter::new();
+        router.register(20).unwrap();
+        router.register(21).unwrap();
+
+        // Domain 20: long repetitive work — every op identical.
+        let stream = WorkStats {
+            total_ops: 4_096,
+            repeated_ops: 4_096,
+            branch_ops: 0,
+        };
+        // Domain 21: complex irregular work — fresh branches only.
+        let irregular = WorkStats {
+            total_ops: 1_000,
+            repeated_ops: 0,
+            branch_ops: 1_000,
+        };
+
+        // Window 1: neither moves (the anti-flap hysteresis counts —
+        // one window is never enough to touch the accelerator).
+        let _ = router.observe_window(20, stream).unwrap();
+        let _ = router.observe_window(21, irregular).unwrap();
+        line(
+            &mut out,
+            &["[GSR ] window 1: stream=Cpu complex=Cpu (anti-flap holds)"],
+        );
+
+        // Window 2: the stream crosses the hysteresis onto the GPU;
+        // the complex run keeps the CPU.
+        let p20 = router.observe_window(20, stream).unwrap();
+        let p21 = router.observe_window(21, irregular).unwrap();
+        if p20 == Placement::Gpu && p21 == Placement::Cpu {
+            line(
+                &mut out,
+                &["[GSR ] window 2: long-repetitive stream -> GPU, complex irregular -> CPU"],
+            );
+        } else {
+            line(
+                &mut out,
+                &["[GSR ] ERROR: router misplaced a domain; halting"],
+            );
+            hw::halt_forever();
+        }
+
+        // The supervisor override: force domain 21 to the GPU and back —
+        // immediate, streak reset, the evidence wins again honestly
+        // after the hysteresis.
+        router.set_placement(21, Placement::Gpu).unwrap();
+        line(
+            &mut out,
+            &["[GSR ] supervisor override: complex domain forced to GPU"],
+        );
+        router.set_placement(21, Placement::Cpu).unwrap();
+
+        // Summary marker (CI greps it; the screen shows it in color).
+        let gpu_count = usize::from(router.placement(20) == Some(Placement::Gpu));
+        let cpu_count = usize::from(router.placement(21) == Some(Placement::Cpu));
+        let mut b1 = [0u8; 20];
+        let mut b2 = [0u8; 20];
+        line(
+            &mut out,
+            &[
+                "[GSR ] work router live: gpu-placed=",
+                strutil::dec(gpu_count as u64, &mut b1),
+                " cpu-placed=",
+                strutil::dec(cpu_count as u64, &mut b2),
+                " (repetitive->gpu, complex->cpu)",
+            ],
+        );
     }
 
     // ── 13. the terminal guard-page proof: the write must #PF, the

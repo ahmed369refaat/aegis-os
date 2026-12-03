@@ -49,6 +49,7 @@ pub mod ext2;
 pub mod fat32;
 pub mod fd;
 pub mod frame_share;
+pub mod gpu_sched;
 pub mod ipc;
 pub mod ivrs;
 pub mod memory;

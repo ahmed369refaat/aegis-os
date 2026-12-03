@@ -841,7 +841,15 @@ done
 sleep 0.3
 
 # -no-reboot turns a triple fault into a clean QEMU exit instead of a loop.
-QEMU_ARGS=("${MACHINE_ARGS[@]}" -kernel "$IMAGE" -display none -serial stdio -no-reboot)
+# ADR-0072: the kernel now mirrors its whole boot log to the legacy VGA
+# text plane at PA 0xB8000 — CI stays headless by default; SCREEN=1 opens
+# the emulated display so a human can watch the boot on the machine's
+# own screen (the serial log is unchanged either way).
+if [ "${SCREEN:-0}" = "1" ]; then
+  QEMU_ARGS=("${MACHINE_ARGS[@]}" -kernel "$IMAGE" -serial stdio -no-reboot)
+else
+  QEMU_ARGS=("${MACHINE_ARGS[@]}" -kernel "$IMAGE" -display none -serial stdio -no-reboot)
+fi
 
 # The q35 driver-stack lane needs its disk images (64 KiB of noise is
 # enough — the kernel reads a sector, it does not care about content —
@@ -1492,6 +1500,19 @@ grep -qF "(virtio-blk) → dom" "$LOG" || { echo "VERIFY FAIL: the virtio-blk cl
     }
     grep -qa "\[GFX2\] text console: 80x30 cells live" "$LOG" || {
       echo "VERIFY FAIL: the text console marker missing"
+      ok=0
+    }
+    # ADR-0072: the ring-0 VGA text plane + the GPU/CPU work router.
+    grep -qa "\[VGA \] text console up: 80x25 at PA 0xB8000" "$LOG" || {
+      echo "VERIFY FAIL: the VGA text-plane marker missing"
+      ok=0
+    }
+    grep -qa "\[GSR \] window 2: long-repetitive stream -> GPU" "$LOG" || {
+      echo "VERIFY FAIL: the GPU/CPU router marker missing"
+      ok=0
+    }
+    grep -qa "\[GSR \] work router live: gpu-placed=" "$LOG" || {
+      echo "VERIFY FAIL: the GPU/CPU router summary missing"
       ok=0
     }
   fi
