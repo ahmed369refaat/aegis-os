@@ -50,7 +50,7 @@
 //! ## THREAT: disk-full during install
 //!
 //! Every write flows through [`HashingSink`]; a
-//! [`ErrorKind::NoSpace`] from the sink propagates immediately and
+//! `ErrorKind::NoSpace` from the sink propagates immediately and
 //! the transaction rolls back — a partially written staging file
 //! never reaches the destination tree.
 
@@ -215,7 +215,7 @@ pub trait ExtractIo {
     /// Write the whole chunk to the staged output.
     ///
     /// # Errors
-    /// Io errors — including [`ErrorKind::NoSpace`] (disk full).
+    /// Io errors — including `ErrorKind::NoSpace` (disk full).
     fn push(&mut self, data: &[u8]) -> Result<()>;
 }
 

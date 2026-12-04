@@ -4,7 +4,7 @@
 //! the host file). Device ids: modern 0x1043, legacy 0x1003.
 //!
 //! The wire format (virtio-serial spec): every guest→host buffer is
-//! [4-byte port id (LE)][payload]; port 0 is the console. The proof
+//! `[4-byte port id (LE)][payload]`; port 0 is the console. The proof
 //! string rides a two-descriptor chain (header + data), published on
 //! the port's TRANSMIT queue (queue index 1), kicked, and its
 //! completion validated against the submission (F7).

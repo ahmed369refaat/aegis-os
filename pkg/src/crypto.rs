@@ -26,7 +26,8 @@
 //! * **Ed25519 *verification* is variable-time by design**: the
 //!   inputs (public key, signature, message) are public, so timing
 //!   leaks nothing. Secret-key operations exist only under
-//!   `cfg(any(test, feature = "signer"))` (see [`ed25519::sign`])
+//!   `cfg(any(test, feature = "signer"))` (see [`ed25519`]'s
+//!   doc-header: sign is the gated entry)
 //!   and are documented as not hardened against side channels —
 //!   signing happens offline, on the repo-build host, never on the
 //!   target.

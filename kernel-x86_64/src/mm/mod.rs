@@ -12,11 +12,11 @@
 //!                         │ its decisions become real PTEs. The    │
 //!                         │ stub's identity window is torn down in │
 //!                         │ mm::init; guard gaps are absent PTEs.  │
-//!   0xFFFF_8880_0000_0000 ├────────────────────────────────────────┤ PML4[273]
+//!   0xFFFF_8880_0000_0000 ├────────────────────────────────────────┤ PML4`[273]`
 //!                         │ direct map: PA 0..1 GiB, RW+NX, G      │
-//!   0xFFFF_FFFF_4000_0000 ├────────────────────────────────────────┤ PML4[511]·PDPT[509]
+//!   0xFFFF_FFFF_4000_0000 ├────────────────────────────────────────┤ PML4`[511]`·PDPT`[509]`
 //!                         │ guarded kernel stacks (mm/stacks.rs)   │
-//!   0xFFFF_FFFF_8000_0000 ├────────────────────────────────────────┤ PML4[511]·PDPT[510]
+//!   0xFFFF_FFFF_8000_0000 ├────────────────────────────────────────┤ PML4`[511]`·PDPT`[510]`
 //!                         │ kernel image: RX text, RO data, RW     │
 //!                         │ data+bss+boot stack (two 2 MiB huge    │
 //!                         │ leaves @ PA 2..6 MiB)                  │
@@ -134,7 +134,7 @@ pub fn init() {
 
 /// The 1-GiB direct-map PDPT indices spanned by [pa, pa+len) —
 /// pure, host-tested. `None` on zero length, arithmetic overflow, or
-/// a range beyond the 512-GiB PML4[273] slot (a wrong address must
+/// a range beyond the 512-GiB PML4`[273]` slot (a wrong address must
 /// refuse, never fault).
 #[must_use]
 pub fn gib_span(pa: u64, len: u64) -> Option<(u64, u64)> {

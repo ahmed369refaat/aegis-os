@@ -57,11 +57,11 @@ mod report {
     pub(crate) const STATUS: u64 = 0x038;
     /// The device config's num_scanouts.
     pub(crate) const SCANOUTS: u64 = 0x040;
-    /// pmode[0].enabled from GET_DISPLAY_INFO.
+    /// pmode`[0]`.enabled from GET_DISPLAY_INFO.
     pub(crate) const ENABLED: u64 = 0x048;
-    /// pmode[0].r.width.
+    /// pmode`[0]`.r.width.
     pub(crate) const MODE_W: u64 = 0x050;
-    /// pmode[0].r.height.
+    /// pmode`[0]`.r.height.
     pub(crate) const MODE_H: u64 = 0x058;
     /// The used ring's index at the end (= 7 commands).
     pub(crate) const USED_IDX: u64 = 0x060;
@@ -77,7 +77,7 @@ mod report {
     pub(crate) const CAPSETS: u64 = 0x090;
     /// types[0..2] as one u64 (0x1101, 0x1100).
     pub(crate) const TYPES01: u64 = 0x900;
-    /// types[6] (low dword) — 0x1100.
+    /// types`[6]` (low dword) — 0x1100.
     pub(crate) const TYPES6: u64 = 0x918;
     /// lens[0..2] as one u64 (280, 24).
     pub(crate) const LENS01: u64 = 0x920;

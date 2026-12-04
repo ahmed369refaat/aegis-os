@@ -29,7 +29,7 @@ use crate::mm::user_layout::{ExecLayout, CANONICAL};
 /// The exec target: ELF64, text RX at 0x400000, data RW at 0x403000
 /// with the bss tail at 0x403800 (the zero-fill probe), entry
 /// `_start` = 0x400000. Built by boot.sh (rustc --emit=obj + ld -T
-/// exec.ld — see the script's step [0]).
+/// exec.ld — see the script's step `[0]`).
 pub const EXEC_TARGET_ELF: &[u8] = include_bytes!("../blob/ring3-exec-target.bin");
 
 /// The registry: one entry per absolute path. Lookup is exact-match —
@@ -47,18 +47,18 @@ pub const EXEC_SH_ELF: &[u8] = include_bytes!("../blob/ring3-sh.bin");
 
 /// The package manager (`pkg/`, K22): the `no_alloc` ring-3 image —
 /// three PT_LOADs under the `SERVICE` contract (a 128-page cage, a
-/// 256 KiB stack), built by boot.sh step [0d], contract-checked at
+/// 256 KiB stack), built by boot.sh step `[0d]`, contract-checked at
 /// every build (`scripts/check-pkg-image.py`) and carried in the
 /// kernel's SECOND 2 MiB leaf (PA 4..6 MiB): the image that outgrew
 /// the single-leaf kernel.
 // P1-1 (the security round): the /bin/pkg manager image is a
-// boot.sh step [0d] artifact — `cargo test` on a fresh clone must not
+// boot.sh step `[0d]` artifact — `cargo test` on a fresh clone must not
 // need it. Host-test builds get a LOUD 1-page stub (its image id is
 // distinct, so no exec-policy declared for the real image ever
 // matches it — and the stub's plan fails the cage check anyway);
 // every non-test build still requires the REAL image at compile
 // time: include_bytes! stays in the cfg(not(test)) arm, so the
-// bare-metal build fails LOUDLY if boot.sh step [0d] was skipped.
+// bare-metal build fails LOUDLY if boot.sh step `[0d]` was skipped.
 #[cfg(not(test))]
 pub const EXEC_PKG_ELF: &[u8] = include_bytes!("../blob/pkg.bin");
 #[cfg(test)]

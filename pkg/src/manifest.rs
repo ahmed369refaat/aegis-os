@@ -368,7 +368,7 @@ pub enum VersionReqKind {
     /// SATISFIES the request, so `any()` can never move an installed
     /// package: `pkg upgrade` asks for `above(installed)` and the
     /// keep shortcut does not fire (found live in K23 — the upgrade
-    /// lane's plan was [keep] forever).
+    /// lane's plan was "keep" forever).
     Above,
 }
 
@@ -1016,8 +1016,8 @@ impl Manifest {
     ///
     /// # Errors
     /// [`ErrorKind::InvalidFormat`] / [`ErrorKind::Unsupported`] /
-    /// [`ErrorKind::TooLarge`] and everything [`validate`] can
-    /// raise. Non-canonical encodings are [`InvalidFormat`].
+    /// [`ErrorKind::TooLarge`] and everything `validate` can
+    /// raise. Non-canonical encodings are `InvalidFormat`.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > limits::MAX_MANIFEST {
             return Err(Error::new(ErrorKind::TooLarge, "manifest above cap"));

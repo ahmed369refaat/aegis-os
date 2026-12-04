@@ -17,9 +17,9 @@
 //! - No EtherType dispatches into a parser blindly: unknown types
 //!   are counted and dropped ([`Error::BadEtherType`]), never
 //!   answered — an unknown-protocol reply would be an amplifier.
-//! - Construction ([`EthFrame::emit`]) bounds-checks the OUTPUT
-//!   buffer before writing a single byte, so a caller passing a
-//!   short buffer gets an error, not a truncated frame on the wire.
+//! - Construction ([`emit`]) bounds-checks the OUTPUT buffer before
+//!   writing a single byte, so a caller passing a short buffer gets
+//!   an error, not a truncated frame on the wire.
 //!
 //! `no_std`, `no_alloc`, no `unsafe` in this module.
 

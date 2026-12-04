@@ -172,7 +172,7 @@ impl UserRun {
     /// touches a user page, it only walks the run's OWN tables and
     /// reads what the run already wrote. CR3-independent on purpose:
     /// the PTE walk and the byte reads both go through the kernel
-    /// direct map (PML4[273], shared by every CR3 in the machine),
+    /// direct map (PML4`[273]`, shared by every CR3 in the machine),
     /// so the scan is safe from the dispatcher's exit handling, from
     /// kmain's drain, or anywhere the run is still in hand — the
     /// K22 lane previously could only run it after switching back to
@@ -1013,7 +1013,7 @@ mod entry {
         panic!("stash_parked: the parked-run table is full (bookkeeping bug)");
     }
 
-    /// ADR-0026: patch a parked run's RAX — gprs[14], the slot
+    /// ADR-0026: patch a parked run's RAX — gprs`[14]`, the slot
     /// `parked_from_syscall` built from the syscall's `result`. The
     /// sync-IPC wake path: the reply/rendezvous sets the value the
     /// parked run's syscall will return when the dispatcher resumes

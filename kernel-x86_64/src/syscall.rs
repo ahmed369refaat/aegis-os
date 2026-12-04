@@ -1629,7 +1629,7 @@ mod exec {
     /// MATERIALIZED — the kernel reads the caller's strings (bounded:
     /// 8 args / 8 env entries, MAX_PATH bytes each; anything past is
     /// -E2BIG exactly like Linux), and builds the SysV initial stack
-    /// before the synthetic park: [rsp] = argc, the argv pointers,
+    /// before the synthetic park: `[rsp]` = argc, the argv pointers,
     /// NULL, the envp pointers, NULL, a minimal AT_NULL auxv, the
     /// strings above. Every GP register still enters ZERO — the
     /// stack is the only thing a fresh image may read.

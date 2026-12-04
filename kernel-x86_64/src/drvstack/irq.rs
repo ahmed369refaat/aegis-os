@@ -5,7 +5,7 @@
 //!
 //! Why the keyboard is the proof vehicle: it is the one interrupt
 //! source the lane can trigger deterministically from the host (the
-//! QMP `send-key` driver fires once the "[KBD] armed" marker appears),
+//! QMP `send-key` driver fires once the "`[KBD]` armed" marker appears),
 //! its line is edge/active-high (the simple RTE encoding), and its
 //! existing poll path stays byte-identical — the IRQ is additive
 //! notification, not a rewrite.
@@ -238,7 +238,7 @@ pub(crate) fn ir_setup_step<const N: usize>(
 
 /// The delivery window, called from the PS/2 step BEFORE the scancode
 /// read: the wait IS the window — the QMP driver fires the key at the
-/// "[KBD] armed" marker, the press arrives MID-WINDOW, and the IRQ
+/// "`[KBD]` armed" marker, the press arrives MID-WINDOW, and the IRQ
 /// delivers through the broker chain (vector → EOI → mailbox). MWAIT
 /// sleeps until the delivery's store wakes the armed line (CPUID-
 /// gated; a spin otherwise). The scancode itself waits in the 8042's

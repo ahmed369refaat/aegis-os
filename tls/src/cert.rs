@@ -7,8 +7,8 @@
 //! Certificate (the entry's own TLV length INCLUDES its SEQUENCE
 //! header — the whole certificate, header and all) →
 //! TBSCertificate's children → the SEQUENCE whose second child is a
-//! BIT STRING (the SPKI; its position shifts with the optional [0]
-//! version and [3] extensions, so it is IDENTIFIED, not positionally
+//! BIT STRING (the SPKI; its position shifts with the optional `[0]`
+//! version and `[3]` extensions, so it is IDENTIFIED, not positionally
 //! assumed) → the BIT STRING's raw key bytes, with the Ed25519 OID
 //! (1.3.101.112 — `06 03 2B 65 70`) checked on the way.
 

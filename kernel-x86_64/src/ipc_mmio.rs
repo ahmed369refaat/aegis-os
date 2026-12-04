@@ -799,12 +799,24 @@ mod tests {
         assert_eq!(devreg_serve_status(9, 0, 0, 0, 4, 0).0, 1, "unknown domain");
         assert_eq!(devreg_serve_status(7, 1, 0, 0, 4, 0).0, 1, "unknown region");
         assert_eq!(devreg_serve_status(7, 0, 0, 0, 3, 0).0, 1, "bad width");
-        assert_eq!(devreg_serve_status(7, 0, 0, 0x100, 4, 0).0, 1, "out of window");
+        assert_eq!(
+            devreg_serve_status(7, 0, 0, 0x100, 4, 0).0,
+            1,
+            "out of window"
+        );
         // unknown-domain and unknown-REGION refusals have no core to
         // count on (no slot exists) — the monitor counts what reached
         // a core: bad width + out-of-window = 2.
-        assert_eq!(core_counters(7), (0, 2), "refusals that reached a core counted");
-        assert_eq!(devreg_serve_status(7, 0, 1, 0x30, 2, 0xBEEF), (0, 0), "a served write");
+        assert_eq!(
+            core_counters(7),
+            (0, 2),
+            "refusals that reached a core counted"
+        );
+        assert_eq!(
+            devreg_serve_status(7, 0, 1, 0x30, 2, 0xBEEF),
+            (0, 0),
+            "a served write"
+        );
         reset_registry_for_tests();
         drop(phys);
     }

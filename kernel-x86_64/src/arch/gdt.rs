@@ -16,10 +16,10 @@
 ///
 /// Everything above 0x20 is ours to place, and PR-1.4 places it by the
 /// SYSCALL/SYSRET slot arithmetic (pinned by a host test below):
-/// - SYSCALL loads CS ← STAR[47:32] and SS ← STAR[47:32]+8, so the
+/// - SYSCALL loads CS ← STAR`[47:32]` and SS ← STAR`[47:32]`+8, so the
 ///   kernel needs a code→data pair at [0x30, 0x38] (the stub's own
 ///   kernel pair is data-before-code and cannot serve).
-/// - SYSRET loads CS ← STAR[63:48]+16 and SS ← STAR[63:48]+8 (RPL 3),
+/// - SYSRET loads CS ← STAR`[63:48]`+16 and SS ← STAR`[63:48]`+8 (RPL 3),
 ///   so user data must sit at 0x20 and user code at 0x28 (data before
 ///   code).
 pub const CODE32: u16 = 0x08; // stub's 32-bit code, kept for the contract
@@ -29,9 +29,9 @@ pub const KERNEL_CODE: u16 = 0x18; // 64-bit kernel code (stub's entry CS)
 pub const USER_DATA: u16 = 0x20;
 /// User code (DPL 3, L=1) — placed for SYSRET's CS = base+16 arithmetic.
 pub const USER_CODE: u16 = 0x28;
-/// Kernel code duplicate the SYSCALL instruction enters on (STAR[47:32]).
+/// Kernel code duplicate the SYSCALL instruction enters on (STAR`[47:32]`).
 pub const SYSCALL_CODE: u16 = 0x30;
-/// Kernel data duplicate SYSCALL enters with (SS = STAR[47:32]+8).
+/// Kernel data duplicate SYSCALL enters with (SS = STAR`[47:32]`+8).
 pub const SYSCALL_DATA: u16 = 0x38;
 pub const TSS_SEL: u16 = 0x40;
 

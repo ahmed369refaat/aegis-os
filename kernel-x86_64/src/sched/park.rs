@@ -589,11 +589,11 @@ mod boot {
     /// with it the depth bookkeeping, never changes). The child's exit
     /// then arrives at depth 0 with a LIVE PARENT: returning it raw to
     /// kmain's launch label used to surface as the step's own domain
-    /// exiting ("[M3] init: ERROR: dom=107 exit=7", found live on
+    /// exiting ("`[M3]` init: ERROR: dom=107 exit=7", found live on
     /// `--verify-q35-noiommu`), and settling it into the mailbox
     /// without handing the CPU back strands the parent parked-runnable
     /// while kmain's drain consumes the child's entry out from under
-    /// the parent's wait4 ("[M3] linux-abi: ERROR: dom=105 exit=7").
+    /// the parent's wait4 ("`[M3]` linux-abi: ERROR: dom=105 exit=7").
     ///
     /// The settle is one path — `settle_exit` — exactly as a
     /// dispatcher exit would settle it: mailbox, scheduler, wait4

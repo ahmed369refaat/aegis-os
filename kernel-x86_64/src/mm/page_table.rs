@@ -10,7 +10,7 @@
 //! a fake frame source built from a real host buffer.
 //!
 //! Table sharing (ADR-0002): every domain PML4 copies the kernel's
-//! [273] (direct map) and [511] (image + stacks) entries — the same
+//! `[273]` (direct map) and `[511]` (image + stacks) entries — the same
 //! physical tables, so the kernel half is identical in every address
 //! space and its global leaves survive CR3 switches.
 
@@ -162,8 +162,8 @@ impl PageTables {
         Ok(PageTables { pml4_pa: pml4 })
     }
 
-    /// Share the kernel's windows: copy PML4[273] (direct map) and
-    /// PML4[511] (kernel image + guarded stacks) from the active tables.
+    /// Share the kernel's windows: copy PML4`[273]` (direct map) and
+    /// PML4`[511]` (kernel image + guarded stacks) from the active tables.
     /// Same physical tables in every address space — the kernel half is
     /// byte-identical everywhere and its global leaves are TLB-stable.
     #[cfg(not(test))]

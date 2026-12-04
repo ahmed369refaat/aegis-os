@@ -721,7 +721,7 @@ impl<'a> BrokerRepository<'a> {
     /// [`limits::MAX_INDEX`]) and returns the length.
     ///
     /// # Errors
-    /// As [`Self::fetch_object`] plus buffer overflow.
+    /// As `fetch_object` plus buffer overflow.
     pub fn fetch_index(&mut self, buf: &mut [u8]) -> Result<usize> {
         let mut n = 0usize;
         let mut sink = |chunk: &[u8]| -> Result<()> {
@@ -739,7 +739,7 @@ impl<'a> BrokerRepository<'a> {
     /// Fetch a package into the cache; returns the cache path.
     ///
     /// # Errors
-    /// As [`Self::fetch_object`] plus cache-write errors.
+    /// As `fetch_object` plus cache-write errors.
     pub fn fetch_package(&mut self, fs: &mut dyn crate::Fs, entry: &IndexEntry) -> Result<Path> {
         // K23: the remote object and the cache file are
         // version-qualified exactly like the local layout

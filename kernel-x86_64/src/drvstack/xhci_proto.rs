@@ -89,7 +89,7 @@ pub(crate) const ER_HOST_CONTROLLER: u32 = 37;
 pub(crate) const CC_SUCCESS: u32 = 1;
 pub(crate) const CC_SHORT_PACKET: u32 = 13;
 
-/// Endpoint context types (§6.2.3, the EP type field, bits [5:3] of
+/// Endpoint context types (§6.2.3, the EP type field, bits `[5:3]` of
 /// the EP context's second dword). The values are pinned against
 /// QEMU's own EPType enum (ref: hcd-xhci.c — ET_CONTROL=4,
 /// ET_INTR_IN=7): the previous constants were misread as 7/6, which
@@ -112,18 +112,18 @@ const CTX_SLOT: u64 = 0x20;
 pub(crate) struct Trb {
     /// Dwords 0-1: the parameter field.
     pub param: u64,
-    /// Dword 2: TD size [23:17] | buffer length [16:0].
+    /// Dword 2: TD size `[23:17]` | buffer length `[16:0]`.
     pub status: u32,
-    /// Dword 3: slot id [31:24] | DIR/TRT [17:16] | type [15:10] | flags | cycle.
+    /// Dword 3: slot id `[31:24]` | DIR/TRT `[17:16]` | type `[15:10]` | flags | cycle.
     pub ctrl: u32,
 }
 
-/// The command-control dword: type [15:10], cycle bit 0, slot id [31:24].
+/// The command-control dword: type `[15:10]`, cycle bit 0, slot id `[31:24]`.
 pub(crate) fn cmd_ctrl(trb_type: u32, cycle: bool, slot: u32) -> u32 {
     (trb_type << TRB_TYPE_SHIFT) | u32::from(cycle) | ((slot & 0xFF) << TRB_SLOT_SHIFT)
 }
 
-/// A transfer TRB's control dword: type [15:10], DIR [16], IDT [6],
+/// A transfer TRB's control dword: type `[15:10]`, DIR `[16]`, IDT `[6]`,
 /// cycle bit 0.
 pub(crate) fn xfer_ctrl(trb_type: u32, dir_in: bool, cycle: bool, idt: bool) -> u32 {
     (trb_type << TRB_TYPE_SHIFT)
@@ -300,25 +300,25 @@ pub(crate) fn ep_ctx_index(ep_num: u8, dir_in: bool) -> u32 {
     2 * u32::from(ep_num.max(1)) + u32::from(dir_in)
 }
 
-/// Slot context dword 0: route string [19:0] (0 — a device on a root-hub
-/// port), speed [23:20] in the PORTSC encoding, Context Entries [31:27].
+/// Slot context dword 0: route string `[19:0]` (0 — a device on a root-hub
+/// port), speed `[23:20]` in the PORTSC encoding, Context Entries `[31:27]`.
 pub(crate) fn slot_ctx_d0(speed: u32, entries: u32) -> u32 {
     ((speed & 0xF) << 20) | ((entries & 0x1F) << 27)
 }
 
-/// Slot context dword 1: Max Exit Latency [15:0] (0) | root-hub port
-/// number [23:16] (1-based) | Number of Ports [31:24] (0 on a root hub).
+/// Slot context dword 1: Max Exit Latency `[15:0]` (0) | root-hub port
+/// number `[23:16]` (1-based) | Number of Ports `[31:24]` (0 on a root hub).
 pub(crate) fn slot_ctx_d1(port1: u32) -> u32 {
     (port1 & 0xFF) << 16
 }
 
-/// Endpoint context dword 0: Interval [23:16] (an exponent in 125-µs micro-frames).
+/// Endpoint context dword 0: Interval `[23:16]` (an exponent in 125-µs micro-frames).
 pub(crate) fn ep_ctx_d0(interval_exp: u8) -> u32 {
     u32::from(interval_exp) << 16
 }
 
-/// Endpoint context dword 1: CErr [2:1] (3), EP type [5:3], Max Packet
-/// Size [31:16].
+/// Endpoint context dword 1: CErr `[2:1]` (3), EP type `[5:3]`, Max Packet
+/// Size `[31:16]`.
 pub(crate) fn ep_ctx_d1(ep_type: u32, max_packet: u32) -> u32 {
     (3 << 1) | ((ep_type & 0x7) << 3) | ((max_packet & 0xFFFF) << 16)
 }

@@ -444,7 +444,7 @@ impl<'a> Transaction<'a> {
     ///
     /// # Errors
     /// [`ErrorKind::BadSignature`], [`ErrorKind::HashMismatch`],
-    /// [`ErrorKind::SymlinkEscape`], [`ErrorKind::NoSpace`],
+    /// [`ErrorKind::SymlinkEscape`], `ErrorKind::NoSpace`,
     /// [`ErrorKind::DowngradeBlocked`], and every extraction error
     /// from `package.rs`.
     pub fn install_package(

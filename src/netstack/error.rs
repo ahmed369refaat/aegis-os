@@ -74,8 +74,9 @@ pub enum Error {
     /// The ARP cache holds no entry for the destination yet — the
     /// request went out; retry after the resolver's deadline.
     ArpPending,
-    /// The ARP cache table is full (all [`MAX_ARP_ENTRIES`] live and
-    /// unexpired). The lookup failed without allocating.
+    /// The ARP cache table is full (all
+    /// [`arp::MAX_ARP_ENTRIES`](crate::netstack::arp::MAX_ARP_ENTRIES)
+    /// live and unexpired). The lookup failed without allocating.
     ArpTableFull,
     /// The single MAC-layer pending-transmit slot is occupied; the
     /// caller retries. Bounded by design (THREAT_MODEL.md §Resource

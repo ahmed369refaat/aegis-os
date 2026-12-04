@@ -19,7 +19,7 @@
 //! loss ([`transaction`]). The manager talks to the world only
 //! through the [`Fs`] trait, whose surface is exactly the
 //! least-privilege syscall mask the domain is granted
-//! ([`BUILD.md`] in this crate's directory), plus the rate-limited
+//! (see `BUILD.md` in this crate's directory), plus the rate-limited
 //! network broker behind [`repository::NetTransport`].
 //!
 //! ## Single-threaded by design
@@ -364,7 +364,7 @@ impl OpenFlags {
     pub const WRONLY: OpenFlags = OpenFlags(1);
     /// Create the file if missing (combined with WRONLY).
     pub const CREATE: OpenFlags = OpenFlags(2);
-    /// Fail with [`ErrorKind::Exists`] if the file already exists
+    /// Fail with `ErrorKind::Exists` if the file already exists
     /// (combined with CREATE). This is the lock primitive.
     pub const EXCL: OpenFlags = OpenFlags(4);
     /// Open a directory itself for `getdents`.
@@ -393,7 +393,7 @@ impl core::ops::BitOr for OpenFlags {
 /// * Treat paths as validated [`Path`] values (no client-side path
 ///   interpretation happens beyond this trait).
 /// * Return an error, never panic, on any failure — including
-///   "disk full" as [`ErrorKind::NoSpace`] so the transaction layer
+///   "disk full" as `ErrorKind::NoSpace` so the transaction layer
 ///   can roll back.
 /// * Implement `rename` atomically w.r.t. crashes of *this* process
 ///   (a rename either happened or did not); cross-process power-loss
@@ -407,9 +407,9 @@ pub trait Fs {
     /// Open `path`, returning a handle.
     ///
     /// # Errors
-    /// [`ErrorKind::NotFound`], [`ErrorKind::Exists`] (O_EXCL race —
-    /// the concurrent-invocation lockout), [`ErrorKind::Access`],
-    /// [`ErrorKind::NoSpace`], [`ErrorKind::IsDir`] / [`ErrorKind::NotDir`]
+    /// `ErrorKind::NotFound`, `ErrorKind::Exists` (O_EXCL race —
+    /// the concurrent-invocation lockout), `ErrorKind::Access`,
+    /// `ErrorKind::NoSpace`, `ErrorKind::IsDir` / `ErrorKind::NotDir`
     /// as applicable.
     fn open(&mut self, path: &Path, flags: OpenFlags) -> Result<u32>;
     /// Read up to `buf.len()` bytes; returns bytes read (0 = EOF).

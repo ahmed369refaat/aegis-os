@@ -13,7 +13,7 @@
 //!   the attack it just stopped ("downgrade blocked", "signature
 //!   rejected", "package is a decompression bomb", ...).
 //!
-//! THREAT: partial installs surface as [`ErrorKind::NoSpace`] /
+//! THREAT: partial installs surface as `ErrorKind::NoSpace` /
 //! [`ErrorKind::Io`]; the transaction layer treats both as
 //! roll-back-now signals (see `transaction.rs` — disk-full is
 //! recoverable *by design*, never a half-installed tree).

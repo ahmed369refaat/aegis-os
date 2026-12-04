@@ -236,7 +236,7 @@ fn write32(offset: u64, v: u32) {
 }
 
 /// Map the LAPIC's MMIO window into the kernel's direct map: the
-/// kernel's own PDPT (PML4[273]'s target) gains entry [3] — a 1 GiB
+/// kernel's own PDPT (PML4`[273]`'s target) gains entry `[3]` — a 1 GiB
 /// page covering PA 0xC000_0000..0x1_0000_0000, which contains the
 /// default LAPIC base. Every per-domain table shares this PDPT through
 /// `install_kernel_entries`, so the window is identical in all address
@@ -458,7 +458,7 @@ mod tests {
 
     /// The LAPIC's VA is direct-map arithmetic over PA 0xFEE00000, and
     /// that PA lands inside the fourth GiB — the exact range the
-    /// WINDOW_PTE maps (PDPT[3] of the direct map, PA 0xC0000000..
+    /// WINDOW_PTE maps (PDPT`[3]` of the direct map, PA 0xC0000000..
     /// 0x1_0000_0000). Note this is deliberately NOT va_to_pa: that
     /// helper describes the FIRST GiB only; the LAPIC window is the
     /// second mapping, created on the target by `map_window`.

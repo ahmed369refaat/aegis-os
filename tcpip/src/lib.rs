@@ -63,7 +63,7 @@ pub struct Config {
     pub client_count: u32,
     /// Request pipes, one per client slot (the service owns each).
     pub req_ch: [u64; MAX_CLIENTS],
-    /// Reply pipes, one per client slot (client i owns rep_ch[i]).
+    /// Reply pipes, one per client slot (client `i` owns `rep_ch[i]`).
     pub rep_ch: [u64; MAX_CLIENTS],
     pub mac: [u8; 6],
     pub _pad: [u8; 2],

@@ -4,10 +4,10 @@
 //! host-tested; the mapping itself is target-only (needs CR3, the stub
 //! tables, and the frame pool).
 //!
-//! Region: `0xFFFF_FFFF_4000_0000` (PML4[511] — the kernel-image PDPT —
+//! Region: `0xFFFF_FFFF_4000_0000` (PML4`[511]` — the kernel-image PDPT —
 //! at PDPT index 509, i.e. directly below the kernel image window). The
-//! stub pre-builds PDPT[510] for the image; the kernel allocates and
-//! installs PDPT[509] for stacks on the first `alloc`.
+//! stub pre-builds PDPT`[510]` for the image; the kernel allocates and
+//! installs PDPT`[509]` for stacks on the first `alloc`.
 //!
 //! This module is deliberately **unsafe-free**: the allocator state is
 //! two atomics (single-CPU today, ready for SMP), and every raw access
@@ -16,7 +16,7 @@
 use crate::frames::FrameError;
 use crate::mm::PAGE;
 
-/// Stack region base (PML4[511], PDPT[509] — see the module diagram in
+/// Stack region base (PML4`[511]`, PDPT`[509]` — see the module diagram in
 /// `mm/mod.rs`).
 pub const STACK_REGION_BASE: u64 = 0xFFFF_FFFF_4000_0000;
 
@@ -194,7 +194,7 @@ mod target {
     static SLOTS: super::StackSlots = super::StackSlots::new();
     static REGION_PD_PA: AtomicU64 = AtomicU64::new(0);
 
-    /// Physical address of the stub's kernel PDPT (PML4[511], flags
+    /// Physical address of the stub's kernel PDPT (PML4`[511]`, flags
     /// stripped) — walked from CR3 through the direct map.
     fn pdpt_hh_pa() -> u64 {
         let pml4 = crate::hw::read_cr3() & ADDR_MASK;
@@ -202,7 +202,7 @@ mod target {
     }
 
     /// Allocate `pages` guarded stack pages in a fresh 2 MiB slot:
-    /// PT[0] absent (the guard), PT[1..=pages] = pool frames RW.
+    /// PT`[0]` absent (the guard), PT[1..=pages] = pool frames RW.
     pub fn alloc<const N: usize>(
         pool: &mut FramePool<N>,
         buddy: &mut BuddyAllocator<N>,
