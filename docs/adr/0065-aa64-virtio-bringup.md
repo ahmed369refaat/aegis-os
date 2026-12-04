@@ -1,9 +1,11 @@
-# ADR-0065: the aa64 virtio-mmio bring-up — LIVE to device-complete; the backend read BLOCKED-2
+# ADR-0065: the aa64 virtio-mmio bring-up — DONE: the full TRUTH-OK read (the BLOCKED-2 era closed by the guest's own 1-byte inhdr bug)
 
-Date: 2026-12-01 (round R7-B, the ADR-0059 "next step" session)
-Status: PARTIALLY DONE — the queue bring-up LANDED (the R5 BLOCK is
-broken); the final read is an environment gap, recorded honestly as
-BLOCKED-2.
+Date: 2026-12-01 (round R7-B, the ADR-0059 "next step" session); CLOSED 2026-12-04 (the follow-up round)
+Status: DONE — the sector-0 read returns the truth pattern through the
+real backend, and the lane gate demands TRUTH-OK (the BLOCKED-2
+acceptance is removed). The "environment gap" was NEVER real: the bug
+was in OUR descriptor chain (the inhdr descriptor carried len=4; the
+struct is ONE byte).
 
 ## What was attempted and what the trail found
 
@@ -166,3 +168,48 @@ every run).
 The lane script now finds the binary via
 `AA64_QEMU` (default: the extracted path above), so a future
 recycle costs one re-extract, not a lane edit.
+
+## CLOSING UPDATE (2026-12-04, the follow-up round): the bug was ours — 1 byte
+
+The last candidate from the original list was run: a STOCK QEMU
+10.0.13 built from source in the sandbox (no Debian +ds patches,
+aarch64-softmmu only) — **and the IOERR was IDENTICAL**. That killed
+the +ds-patch hypothesis too, but this time the build was OURS, so
+the hunt could go INSIDE: temporary fprintf probes were added at
+virtio-blk.c's five IOERR sites and the request-shape reads, and one
+run told the whole story:
+
+```
+DBG-PRE : in_num=2 in_len=516 iov0=512 iov1=4
+DBG-POST: in_num=2           iov0=512 iov1=3   <- 1 byte discarded, not 4
+DBG-QIOV: size=515 niov=2
+DBG-IOERR-B: sect_range_ok false sector=0 size=515
+```
+
+`iov_discard_back_undoable(..., sizeof(struct virtio_blk_inhdr))`
+discards **ONE** byte — `struct virtio_blk_inhdr` is
+`{ unsigned char status; }` (virtio_blk.h's own struct), not a u32.
+Our descriptor chain carried `desc[2].len = 4`; after the device's
+1-byte discard, 3 trailing bytes stayed in the qiov:
+`512 + 3 = 515`, `515 % 512 != 0`, `virtio_blk_sect_range_ok`
+returned false, and the request completed IOERR **on every backend
+ever tried** (Debian +ds, qcow2, 1-MiB padded raw, and the stock
+build — the four "hypotheses" all fell to the same 3 bytes).
+
+THE FIX (examples/aarch64-boot/src/lib.rs): `desc[2].len = 1`
+(the device writes the 1-byte status into the first byte of the
+BLK_STATUS pad word), and the used-ring length check 516 -> 513
+(512 data + 1 status). One line of guest code, two rounds of
+environment-chasing — the ADR's own lesson, written by its own end:
+**before blaming the environment, print the request the device
+actually received.**
+
+The lane (scripts/aa64-boot.sh) now REQUIRES the real read:
+`TRUTH-OK` in the output, the IOERR marker itself is a FAIL, and
+the lane runs against the stock build when `AA64_QEMU` points at
+it (the default stays the extracted Debian binary — both work now
+that the request is well-formed; verified on both this round).
+
+The probes were stripped from the source after the hunt (the stock
+tree stays stock); the built binary remains under
+`/tmp/qemu-build/build/qemu-system-aarch64` for this session.

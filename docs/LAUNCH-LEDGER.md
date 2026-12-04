@@ -40,10 +40,12 @@ The audit's own named residuals, honest and linked:
   `scripts/check-launch-readiness.sh` is the executable GO/NO-GO
   checklist: 16/16 GO at the round's commit (host suites + blobs +
   docs + the four QEMU lanes).
-- **C1 stayed BLOCKED-2** — both of ADR-0065's "next step" backend
-  hypotheses (1-MiB-padded raw, qcow2) were tested live this round
-  and DISPROVEN (same IOERR; recorded in the ADR). The one
-  remaining move is a stock (non-`+ds`) QEMU build.
+- **C1 — CLOSED the follow-up round (F2/C1)**: the BLOCKED-2 verdict
+  was retired by building a stock (non-`+ds`) QEMU 10.0.13 from
+  source and probing the request path inside virtio-blk.c — the
+  IOERR was the GUEST's own 1-byte inhdr bug (`desc[2].len=4` for a
+  1-byte struct), not the environment. The read is TRUTH-OK on both
+  QEMU builds; the environment was always innocent.
 
 ## DONE — the launch image's proven surface
 
@@ -82,7 +84,7 @@ image does not ship them at all.)
 
 | What | Why blocked | The exact next step (recorded in the ADR) |
 |----|----|----|
-| The aarch64 virtio-blk QUEUE bring-up (R5→R7-B) | **BROKEN OPEN (R7-B, ADR-0065)**: the R5 root cause was the register offsets, not the transport — the canonical file (linux/virtio_mmio.h, live-probed) is now the driver's; the bring-up runs end to end (negotiate VERSION_1 → split addresses → QUEUE_READY → notify → the device processes the request, QEMU-trace-proven). **BLOCKED-2**: the backend read returns IOERR in this sandbox's QEMU 10.0.13+ds (image/backend/AIO/ioeventfd all ruled out live) — the next session's exact steps are in ADR-0065 |
+| The aarch64 virtio-blk read (R5→R7-B→F2/C1) | **DONE (F2/C1, this round)**: the full sector-0 TRUTH-OK read — the bug was OURS (the inhdr descriptor carried len=4; `virtio_blk_inhdr` is ONE byte), found by building stock QEMU 10.0.13 from source and probing virtio-blk.c's five IOERR sites (`515 % 512 != 0` -> `sect_range_ok` false, on EVERY backend ever tried). Fix: `desc[2].len=1` + used-len 513. Verified on BOTH the stock build and the Debian +ds binary (ADR-0065's closing update has the full trail). The lane gate now REQUIRES TRUTH-OK; the IOERR marker itself fails |
 | The NVIDIA GPU driver (R3-B) | the donated consumer card is absent from this sandbox; the claim/containment discipline is live, the workload is not | ADR-0057: the honest BLOCKED — hardware the environment simply does not hold |
 
 ## The launch image (what a v1 user actually boots)

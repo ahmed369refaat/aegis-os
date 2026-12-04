@@ -143,13 +143,13 @@ grep -qF "[AA64] SMP: 2 cores live" "$OUT" \
 # transport. The read must return the script-generated truth
 # pattern exactly (fresh every run — a planted pass impossible);
 # a bring-up failure parks LOUD and the step code rides the line.
-# R7-B: the bring-up must reach device-complete — either the
-# full TRUTH-OK read or the honest BLOCKED-2 (LIVE to
-# device-complete, backend IOERR — ADR-0065). A step-failure or
-# a parked guest is red.
+# F2/C1 (this round): the BLOCKED-2 era is OVER — the read is
+# TRUTH-OK (the 1-byte inhdr fix; ADR-0065's full story). The gate
+# now demands the real read; the old BLOCKED-2 acceptance is gone.
 grep -qF "virtio-blk: sector 0 read TRUTH-OK" "$OUT" \
-  || grep -qF "virtio-blk: bring-up LIVE to device-complete" "$OUT" \
-  || { echo "AA64 BOOT: FAIL — the virtio-blk bring-up did not reach device-complete (see ADR-0065)"; ok=0; }
+  || { echo "AA64 BOOT: FAIL — the virtio-blk sector-0 read is not TRUTH-OK (see ADR-0065)"; ok=0; }
+grep -qF "backend read IOERR" "$OUT" \
+  && { echo "AA64 BOOT: FAIL — the backend IOERR marker fired (see ADR-0065)"; ok=0; }
 grep -qF "virtio-blk: bring-up FAILED" "$OUT" \
   && { echo "AA64 BOOT: FAIL — the virtio-blk bring-up failed LOUD (see ADR-0065)"; ok=0; }
 grep -qF "[AA64] semihosting SYS_EXIT" "$OUT" \

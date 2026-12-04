@@ -1756,7 +1756,16 @@ fn virtio_blk_read_sector0() -> Result<(), u64> {
         };
         VIRTQ_DESC.desc[2] = VirtqDesc {
             addr: st_pa,
-            len: 4, // wo — the device writes the status
+            // F2/C1 (this round, the hunt's end): virtio_blk_inhdr is
+            // ONE byte (unsigned char status — virtio_blk.h's own
+            // struct), NOT four. Every earlier round wrote 4, the
+            // device's inhdr-discard left 3 trailing bytes in the
+            // qiov (515 = 512+3), 515 % 512 != 0 failed
+            // sect_range_ok -> IOERR on EVERY backend (the +ds/qcow2/
+            // 1MiB hypotheses all fell to this). The BLK_STATUS pad
+            // stays a u32 word; the descriptor carries its FIRST
+            // byte only.
+            len: 1, // wo — the device writes the 1-byte status
             flags: 2,
             next: 0,
         };
@@ -1796,9 +1805,9 @@ fn virtio_blk_read_sector0() -> Result<(), u64> {
             return Err(4);
         }
         // The used element's len is the TOTAL the device wrote
-        // across the writable chain: 512 (data) + 4 (the inhdr
-        // status word) = 516.
-        if elem.len != 516 {
+        // across the writable chain: 512 (data) + 1 (the inhdr
+        // status BYTE — the F2/C1 fix) = 513.
+        if elem.len != 513 {
             return Err(5);
         }
         // The truth check reads the buffer IN PLACE (a 512-byte
