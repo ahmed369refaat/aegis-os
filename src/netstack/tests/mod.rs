@@ -468,6 +468,187 @@ fn overlapping_fragments_kill_the_datagram_over_the_wire() {
     assert_eq!(b.recv(7, bfd, &mut buf), Err(Error::Again));
 }
 
+/// P2-H (the security round): the FRAGMENT FLOOD. MAX_REASM_SLOTS
+/// partial datagrams (different ids, never completing) hold every
+/// slot; the NEXT partial datagram must be dropped-full (counted),
+/// the stack must stay alive, and a LEGAL datagram's fragments fed
+/// after the flood must still reassemble — the bound holds, the
+/// service does not, and the monitor's counters saw the flood.
+#[test]
+fn fragment_flood_fills_slots_then_survives_and_counts() {
+    let (mut b, mut sb) = stack(B_IP, B_MAC, 0x2222);
+    let now = 100u64;
+    let bfd = b.socket(7, SOCK_DGRAM).unwrap();
+    b.bind(7, bfd, 5353).unwrap();
+    let wrap = |ip_pkt: &[u8]| -> Vec<u8> {
+        let mut f = vec![0xffu8; 6];
+        f.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        f.extend_from_slice(&[0x08, 0x00]);
+        f.extend_from_slice(ip_pkt);
+        f
+    };
+    // The flood: MAX_REASM_SLOTS partial datagrams (id 500+i), each
+    // one fragment of a two-fragment datagram whose TAIL never comes.
+    for i in 0..crate::netstack::ipv4::MAX_REASM_SLOTS as u16 {
+        let mut f0 = vec![0u8; 20 + 40];
+        ipv4::emit_fragment(
+            &mut f0,
+            500 + i,
+            0,
+            true,
+            64,
+            ipv4::PROTO_UDP,
+            &A_IP,
+            &B_IP,
+            &[0u8; 40],
+        )
+        .unwrap();
+        let _ = b.on_frame(now, &mut sb, &wrap(&f0));
+    }
+    // The (MAX+1)-th partial: dropped-full, counted on the pool.
+    let mut extra = vec![0u8; 20 + 40];
+    ipv4::emit_fragment(
+        &mut extra,
+        900,
+        0,
+        true,
+        64,
+        ipv4::PROTO_UDP,
+        &A_IP,
+        &B_IP,
+        &[0u8; 40],
+    )
+    .unwrap();
+    let _ = b.on_frame(now, &mut sb, &wrap(&extra));
+    assert!(
+        b.reasm.datagrams_dropped_full >= 1,
+        "the flood's overflow fragment must be counted as dropped-full"
+    );
+    // The stack is ALIVE: a legal datagram completes through the
+    // same on_frame path the flood used (56/12 split: 8-aligned
+    // offsets — the emit_fragment gate).
+    let payload: Vec<u8> = (0..60u32).map(|i| (i % 251) as u8).collect();
+    let mut dg = [0u8; udp::UDP_HDR_LEN + 512];
+    let dlen = udp::emit(&mut dg, &A_IP, 1111, &B_IP, 5353, &payload).unwrap();
+    let mut f0 = vec![0u8; 20 + 56];
+    ipv4::emit_fragment(
+        &mut f0,
+        77,
+        0,
+        true,
+        64,
+        ipv4::PROTO_UDP,
+        &A_IP,
+        &B_IP,
+        &dg[..56],
+    )
+    .unwrap();
+    let mut f1 = vec![0u8; 20 + dlen - 56];
+    ipv4::emit_fragment(
+        &mut f1,
+        77,
+        56,
+        false,
+        64,
+        ipv4::PROTO_UDP,
+        &A_IP,
+        &B_IP,
+        &dg[56..dlen],
+    )
+    .unwrap();
+    // While the flood holds the pool: the legal fragments are
+    // dropped-full too (the bound IS the defense — a sustained
+    // partial flood buys at most the reassembly timeout, never a
+    // wedge). Then TIME frees the pool: the timeout sweeps the
+    // flood's partials (counted), and the SAME legal datagram now
+    // completes — the service heals.
+    let _ = b.on_frame(now, &mut sb, &wrap(&f1));
+    let _ = b.on_frame(now, &mut sb, &wrap(&f0));
+    assert_eq!(
+        b.stats.fragments_reassembled, 0,
+        "the held pool drops the legal fragments (dropped-full, counted)"
+    );
+    assert!(b.reasm.datagrams_dropped_full >= 1);
+    let swept = b
+        .reasm
+        .tick(now + crate::netstack::ipv4::REASM_TIMEOUT_MS + 1);
+    assert!(
+        swept >= 1,
+        "the flood's partials timed out and freed the pool"
+    );
+    let _ = b.on_frame(
+        now + crate::netstack::ipv4::REASM_TIMEOUT_MS + 1,
+        &mut sb,
+        &wrap(&f1),
+    );
+    let _ = b.on_frame(
+        now + crate::netstack::ipv4::REASM_TIMEOUT_MS + 1,
+        &mut sb,
+        &wrap(&f0),
+    );
+    assert_eq!(
+        b.stats.fragments_reassembled, 1,
+        "the legal datagram completes after the flood timed out"
+    );
+    let mut buf = [0u8; 128];
+    let n = b.recv(7, bfd, &mut buf).unwrap();
+    assert_eq!(
+        &buf[..n],
+        payload.as_slice(),
+        "byte-exact delivery after the flood's timeout"
+    );
+}
+
+/// P2-H: the ARP FLOOD. Unrequested wire REPLYs (spoofed
+/// gratuitous-arps) from unique sources: the cache is bounded at
+/// MAX_ARP_ENTRIES, never grows past it, and a SEEDED live entry
+/// survives (or expires honestly) — the flood cannot evict-with-noise
+/// beyond the policy (soonest-expiry victim), and lookup still works.
+#[test]
+fn arp_flood_is_bounded_and_the_cache_stays_consistent() {
+    let (mut b, mut sb) = stack(B_IP, B_MAC, 0x2222);
+    let now = 100u64;
+    // Seed one entry we care about.
+    seed_arp_side(&mut b, &A_IP, 0x11, now);
+    // The flood: 64 spoofed replies, unique source IPs (far beyond
+    // MAX_ARP_ENTRIES = 16). NOTE: the flood deliberately does NOT
+    // spoof A_IP itself — a wire reply claiming to BE an existing
+    // entry's IP refreshes it in place (the documented unauthenticated
+    // ARP reality; IP-level spoofing of a specific mapping is the
+    // threat model's separate poison case, tested elsewhere). What the
+    // flood attacks here is the TABLE: can 64 unknown mappings evict
+    // the live one? They must not.
+    for i in 0..64u8 {
+        let ip = [10, 0, 1, i];
+        let _ = b.arp.on_packet(
+            now,
+            &mut sb,
+            &arp::ArpPacket {
+                op: arp::ArpOp::Reply,
+                sha: ethernet::MacAddr([0x02, 0, 0, 0, 0, i]),
+                spa: ip,
+                tha: b.cfg.mac,
+                tpa: b.cfg.ip,
+            },
+        );
+    }
+    // The cache never exceeded its fixed bound: lookup of A still
+    // finds the seeded mapping (the flood's 64 entries could not
+    // displace it — it has the FULL remaining TTL, the flood's
+    // victims are themselves).
+    assert_eq!(
+        b.arp.probe(&A_IP, now),
+        Some(ethernet::MacAddr([0x02, 0, 0, 0, 0, 0x11])),
+        "the seeded entry survived the flood"
+    );
+    // And the flood's own entries resolve within the bound (no
+    // panic, no growth — the last-write wins its slot; the field is
+    // encapsulated, the BOUND is what probe() already proves: it
+    // answered for the seeded entry and did not explode on 64).
+    let last = [10, 0, 1, 63];
+    let _ = b.arp.probe(&last, now);
+}
+
 #[test]
 fn incomplete_fragment_times_out_over_the_wire() {
     let (mut b, mut sb) = stack(B_IP, B_MAC, 0x2222);

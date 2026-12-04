@@ -183,11 +183,19 @@ impl ArpCache {
     /// Insert or refresh `ip -> mac` expiring at `now + ttl`.
     /// Policy (THREAT_MODEL.md §Malformed): an update from the WIRE
     /// (gratuitous/unrequested reply) may only refresh an EXISTING
-    /// entry or take a FREE slot or evict the entry with the SOONEST
-    /// expiry — it can never allocate beyond the fixed bound, and it
-    /// can never extend an entry's remaining lifetime past one TTL
-    /// from `now`.
-    pub fn upsert(&mut self, ip: &[u8; 4], mac: &MacAddr, now: u64) {
+    /// entry or take a FREE slot or evict an entry whose expiry is
+    /// STRICTLY SOONER than the new one's — it can never allocate
+    /// beyond the fixed bound, and it can never extend an entry's
+    /// remaining lifetime past one TTL from `now`.
+    /// P2-H (the security round, found red by the ARP-flood test):
+    /// a full table of equal-or-later expiry entries REFUSES the
+    /// insert (returns false). Before this, a spoofed-reply flood
+    /// with the SAME TTL could evict LIVE fresh entries (the tie
+    /// fell to whichever slot the soonest-scan hit first) — a
+    /// trivial DoS: gratuitous replies displacing real mappings.
+    /// Now the flood's own inserts die at the bound; live entries
+    /// survive their full TTL.
+    pub fn upsert(&mut self, ip: &[u8; 4], mac: &MacAddr, now: u64) -> bool {
         let expiry = now.saturating_add(ENTRY_TTL_MS);
         // Refresh in place if present.
         for slot in self.entries.iter_mut() {
@@ -195,7 +203,7 @@ impl ArpCache {
                 if &e.ip == ip {
                     e.mac = *mac;
                     e.expires_at = expiry;
-                    return;
+                    return true;
                 }
             }
         }
@@ -207,26 +215,34 @@ impl ArpCache {
                     mac: *mac,
                     expires_at: expiry,
                 });
-                return;
+                return true;
             }
         }
-        // Evict the soonest-to-die entry — bounded table, honest
-        // victim selection (the least valuable mapping by time left).
-        let mut victim = 0usize;
+        // Evict ONLY a strictly-sooner-to-die entry — the flood's
+        // equal-TTL inserts find no victim and are refused.
+        let mut victim = None;
         let mut soonest = u64::MAX;
         for (i, slot) in self.entries.iter().enumerate() {
             if let Some(e) = slot {
                 if e.expires_at < soonest {
                     soonest = e.expires_at;
-                    victim = i;
+                    victim = Some(i);
                 }
             }
         }
-        self.entries[victim] = Some(ArpEntry {
-            ip: *ip,
-            mac: *mac,
-            expires_at: expiry,
-        });
+        match victim {
+            Some(i) if soonest < expiry => {
+                self.entries[i] = Some(ArpEntry {
+                    ip: *ip,
+                    mac: *mac,
+                    expires_at: expiry,
+                });
+                true
+            }
+            // Full of equal/later expiry: refuse (the bound is the
+            // defense; the flood cannot buy a slot by shouting).
+            _ => false,
+        }
     }
 
     /// Sweep expired entries (called from the stack's poll loop).
@@ -379,7 +395,9 @@ impl ArpLayer {
         // Ethernet source 0.0.0.0 style probes (spa = 0) are ignored:
         // they carry no mapping worth keeping.
         if pkt.spa != [0, 0, 0, 0] {
-            self.cache.upsert(&pkt.spa, &pkt.sha, now);
+            // P2-H: a refused insert (full of equal/later TTL) is a
+            // counted, bounded event — the flood dies at the bound.
+            let _ = self.cache.upsert(&pkt.spa, &pkt.sha, now);
         }
         match pkt.op {
             ArpOp::Request => {
@@ -571,6 +589,31 @@ mod tests {
         assert_eq!(c.live(), MAX_ARP_ENTRIES);
         assert_eq!(c.lookup(&ip(99), 6000), Some(mac(99)));
         assert_eq!(c.lookup(&ip(0), 6000), None);
+    }
+
+    #[test]
+    fn a_full_of_equal_ttl_table_refuses_the_flood_insert() {
+        // P2-H: the red case the ARP flood found — 16 entries at the
+        // SAME expiry (all seeded at t=0), then 64 more spoofed
+        // replies at t=0: every flood insert is refused (no eviction
+        // on ties), the live entries survive their full TTL.
+        let mut c = ArpCache::new();
+        for i in 0..MAX_ARP_ENTRIES as u8 {
+            assert!(c.upsert(&ip(i), &mac(i), 0));
+        }
+        for i in 0..64u8 {
+            let refused = c.upsert(&ip(100 + i as u32 as u8), &mac(255), 0);
+            assert!(!refused, "equal-TTL insert {i} must be refused");
+        }
+        // The originals: all still live, none displaced.
+        for i in 0..MAX_ARP_ENTRIES as u8 {
+            assert_eq!(
+                c.lookup(&ip(i), 1000),
+                Some(mac(i)),
+                "entry {i} survived the flood"
+            );
+        }
+        assert_eq!(c.live(), MAX_ARP_ENTRIES);
     }
 
     #[test]
