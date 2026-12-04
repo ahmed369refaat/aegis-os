@@ -84,8 +84,8 @@ SECRET_SCAN_EXCLUDE=(
     # verifies the server against this key BY NAME, SSH's
     # known-hosts model). Its secrecy has no value; every OTHER key
     # file in the tree stays loud.
-    'tls/tests/server-key.pem'
-    'tls/tests/hostile-key.pem'
+    'tls/tests/TEST-ONLY-server-key.pem'
+    'tls/tests/TEST-ONLY-hostile-key.pem'
 )
 
 # Prints the paths among "$@" that are text files matching a pattern.

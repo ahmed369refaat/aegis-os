@@ -293,8 +293,10 @@ use std::process::{Child, Command};
 
 pub(crate) mod low_order;
 pub(crate) mod mac_window;
+pub(crate) mod test_only_keys;
 
-const PIN: [u8; 32] = hex("336a06e3f7a9c210adc95dcbeddb980f002585d937bde4ca3defb7e7fe816fc0");
+pub(crate) const PIN: [u8; 32] =
+    hex("336a06e3f7a9c210adc95dcbeddb980f002585d937bde4ca3defb7e7fe816fc0");
 pub(crate) const CLIENT_PRIVATE: [u8; 32] =
     hex("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90");
 const CLIENT_RANDOM: [u8; 32] =
@@ -347,7 +349,7 @@ fn record_the_openssl_flight() {
         .args([
             "../scripts/tls_echo_server.py",
             &port.to_string(),
-            "tests/server-key.pem",
+            "tests/TEST-ONLY-server-key.pem",
             "tests/server-cert.pem",
         ])
         .stdin(std::process::Stdio::piped()) // keep stdin OPEN: servers exit on EOF
