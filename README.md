@@ -1,15 +1,43 @@
 # AegisOS
 
-**A secure OS core that actually boots: a `no_std`, zero-dependency policy kernel with Unix-philosophy semantics (VFS with Unix permissions and chroot, pipes, signals, fd tables, CFS scheduling, buddy allocator, brokered sockets) under strict per-domain isolation, a graduated behavior-driven security monitor — and a bootable x86_64 kernel that runs it all on real hardware memory.**
+**A secure OS core that actually boots: a `no_std`, zero-dependency policy kernel with Unix-philosophy semantics (VFS with Unix permissions and chroot, pipes, signals, fd tables, CFS scheduling, buddy allocator, brokered sockets) under strict per-domain isolation, a graduated behavior-driven security monitor — plus its own TCP/IP stack, a TLS 1.3 client, an Ed25519-signed package manager, and five ring-3 driver domains — all on a bootable x86_64 kernel running on real hardware memory.**
 
 [![CI](https://github.com/ahmed369refaat/aegis-os/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmed369refaat/aegis-os/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Tests: 916](https://img.shields.io/badge/tests-916%20passing-brightgreen.svg)](tests/)
+[![Tests: 1086](https://img.shields.io/badge/tests-1086%20passing-brightgreen.svg)](tests/)
 [![Boot](https://img.shields.io/badge/boots%20in%20QEMU-ring--3%20isolation%20live%20%F0%9F%9F%A2-brightgreen.svg)](#quick-start)
 
 > The name: **Aegis** (the shield). One rule shapes the whole design: everything runs inside an isolated `Domain`, and every privilege is granted once and can only ever shrink.
 
 ## Current status — honestly stated
+
+- **(P2, the security-audit round — five reviewer findings closed red→green, plus the round's own census):**
+  **(P1-2) the weak ECDHE share gate (ADR-0074)** — a zero/small-order X25519 peer
+  share (u=0, u≥p, the 0/1/p-1 encodings) was ACCEPTED as a normal key exchange;
+  `weak_share()` now refuses it typed (`Error::WeakKeyShare`) in constant time, and
+  the recorded flight still completes. **(P1-3) the MAC window (ADR-0075)** — the
+  record layer's 2084-byte ceiling was below RFC 8446's own 16 KiB + expansion
+  bound, so a legal 4 KiB record FAILED to seal; the window is now the RFC's exact
+  16416 and anything beyond refuses. **(P1-4) the devreg status ambiguity
+  (ADR-0076)** — a failed `SYS_DEVREG` read was indistinguishable from a
+  successful all-ones read; status now rides R10 (25 checked sites across the 8
+  ring-3 drivers), the blobs rebuilt, the full boot re-verified. **(P1-1) the clean
+  clone** — one documented command (`scripts/build-host-fixtures.sh`) builds the
+  repo's trusted test blobs; `cargo test --workspace` is green from a fresh clone
+  (1086 tests). **(P2-A) the panic census** — `scripts/panic-audit-count.py`
+  counts all 2904 panic-capable sites in non-test code (`docs/arch/panic-audit.md`
+  classifies them); the ONE site reachable from device-sourced data
+  (`vector_handler`'s unwired-vector panic) now degrades to the spurious no-op
+  stub, tested. **(P2-H) the flood bounds** — the ARP-flood eviction DoS is closed
+  (a spoofed-reply flood with equal TTL used to evict LIVE cache entries; the
+  table now evicts only strictly-sooner expiry and refuses when full — pinned by
+  `arp_flood_is_bounded_and_the_cache_stays_consistent`), and the fragment-flood
+  property is pinned (partials hold the pool for at most `REASM_TIMEOUT_MS`,
+  legal datagrams complete after the sweep — never a wedge). The TLS crate is
+  `forbid(unsafe_code)`; tcpip/pkg are `deny(undocumented_unsafe_blocks)`. The
+  TEST-ONLY fixture keys are renamed, README'd, and proven unrelated to production
+  trust roots. Remaining debt is named in `docs/arch/panic-audit.md` and the
+  round's final report.
 
 - **(P1-2) real binaries through the signed package path + the documented toolchain:**
   the repo fixture's packages now carry REAL programs across THREE compiler paths —
@@ -78,7 +106,7 @@
 - **Per-domain page tables (Stage 1 / PR-1.3)**: the lib's ten-check memory policy is the gate, and its decisions become hardware — `map_region` policy-checks first, then backs every accepted page with a scrubbed pool frame and a live PTE (U set, NX unless executable, guard gaps as **absent** pages). Two domains, disjoint tables, the same VA resolving to different frames — proven live in QEMU, including an NX exec fault that resumes cleanly and a guard-gap read that faults with CR2 naming the page. Pool grows to 4096 frames (16..32 MiB); `mm` stays unsafe-free. **11 new host tests** pin the walk, the policy gating, and unmap/rollback.
 - **Higher-half kernel + direct map (Stage 1 / PR-1.2, ADR-0002)**: the kernel links at `0xFFFFFFFF80000000` (loaded at PA 2 MiB via a linker `AT()` + objcopy-by-LMA split), the stub maps three windows before entry — kernel image, direct map (`0xFFFF888000000000`+PA, RW, never X), and a bring-up identity window the kernel **tears down and proves dead** right after entry. Guarded kernel stacks (absent-PTE guard pages, pool-backed, scrub-on-free) fault for real when run over; per-CPU state is anchored at the GS base. The `mm` layer itself is unsafe-free by design. **7 new host tests** pin the translation and slot arithmetic.
 - **Exception machinery (Stage 1 / PR-1.1)**: a kernel-owned GDT/TSS/IDT with a uniform exception frame, IST stacks for `#DF/#NMI/#MC/#SS`, and a live negative test — the boot forces a hardware `#DE` and the dispatch prints the diagnosis and the selftest marker before powering off. Every fault from here on is diagnosed, not a silent hang. **11 new host tests pin the descriptor/frame encodings, including the boot-stub GDT literals as an ABI contract.**
-- Unsafe policy enforced by machine, not convention: the policy core is `forbid(unsafe_code)`; the kernel is `deny(unsafe_code)` with a five-entry allowlist (`arch/`, `boot/`, `hw.rs`, `memops.rs`, `sched/`), every item carrying a `SAFETY` note, and a **ratchet** (`scripts/unsafe-count.txt`, baseline 78) that fails CI if the count grows without an ADR.
+- Unsafe policy enforced by machine, not convention: the policy core is `forbid(unsafe_code)`; the kernel is `deny(unsafe_code)` with an allowlist (`arch/`, `boot/`, `hw.rs`, `memops.rs`, `sched/` + three SAFETY-documented static-mut files), every item carrying a `SAFETY` note, and a **ratchet** (`scripts/unsafe-count.txt`, baseline 132, every step ADR'd in the file itself) that fails CI if the count grows without an ADR; `tls` is `forbid(unsafe_code)`, `tcpip`/`pkg` are `deny(undocumented_unsafe_blocks)`.
 
 **Not yet — the explicit P2 list (no aspiration, only named work):**
 
@@ -130,6 +158,8 @@ xHCI + the USB keyboard, the GFX console, the RTC).
 ## Quick start
 
 ```bash
+./scripts/build-host-fixtures.sh   # FIRST: build the trusted test blobs (pkg fixture + /bin/pkg image) —
+                            # one documented command; a fresh clone does NOT compile its tests without it
 ./boot.sh                 # build the kernel and boot it in QEMU (needs qemu-system-x86)
 ./boot.sh --verify        # ...and assert EVERY marker: M1 + selftests + ring-3 + M3 (persist-excluded)
 ./boot.sh --verify-q35    # the same machine on the q35 chipset
@@ -137,12 +167,17 @@ xHCI + the USB keyboard, the GFX console, the RTC).
 ./boot.sh --verify-persist  # TWO boots, one disk: boot 1 writes persist.txt, boot 2 reads it back
 ./boot.sh --verify-shell    # PID 1 + the TTY + the shell's ls/exec round-trip
 ./boot.sh --verify-smp      # TWO CPUs: the AP woken through the trampoline, alive in Rust (-smp 2)
+./boot.sh --verify-gpu      # the GFX console: the ring-3 GPU domain's own image on the host scanout
+./boot.sh --verify-audio    # the ring-3 HDA audio domain
 ./boot.sh --iso             # build the BARE-METAL boot CD (target/aegis.iso — burn to CD/USB as-is)
 ./boot.sh --verify-iso      # ...and boot it the real way: SeaBIOS -> GRUB -> El Torito (no -kernel),
                             #    on the DEFAULT CPU model, with the ext2 root as a GRUB module
 
-cargo test                       # 470 policy-core tests
-cargo test -p aegis-kernel       # 320 host tests: boot + arch/mm/gate/ring-3/sysabi/file-ABI/elf/netdata/ext2 encodings
+cargo test                       # 608 policy-core tests (513 core + tcpip + sdk)
+cargo test -p aegis-kernel       # 380 host tests: boot + arch/mm/gate/ring-3/sysabi/file-ABI/elf/netdata/ext2
+cargo test -p aegis-tls          # 33: RFC vectors, hostile battery, keylog comparison
+cargo test -p aegis-pkg          # 62: threat-model coverage of the package path
+cargo test --workspace           # everything: 1086 tests
 cargo build --target thumbv7em-none-eabihf   # the core still builds for bare-metal ARM
 ```
 
@@ -168,6 +203,9 @@ What the boot log shows (CI greps exactly these): the GDT/TSS/IDT going live, th
 | Profiles | `profile` | service types | service / parser / driver / plugin / netd — least privilege |
 | Monitoring | `monitor` + `response` | auditd/ML security | integer risk score, hysteresis, Log → Tighten → Quarantine |
 | Telemetry | `ringbuf` | relay/perf rings | SPSC, drop-and-count when full — never blocks |
+| TCP/IP | `src/netstack` | the network stack | bounded ARP table (flood-refusing), bounded reassembly (timeout heals), SYN cookies + rate windows |
+| TLS 1.3 | `tls` | TLS | X25519 weak-share gate, RFC-exact MAC window, forbid(unsafe_code), zero deps, pinned by RFC vectors + hostile battery |
+| Packages | `pkg` | apt/dpkg (minimal) | Ed25519 manifests, TOCTOU re-hash, WAL + rename commit, bomb guards, monotonic epochs |
 
 ## The syscall pipeline
 
@@ -196,11 +234,11 @@ On the booted kernel, all of this sits on real memory: `_start` → long mode �
 
 Five real signals from the fast path — denied ratio, faults, capability-escalation attempts, out-of-profile syscall bits, rate spikes — feed an integer-only risk score (u128 intermediates, deterministic, overflow-proof). Graduated response with anti-flap: a single bad window never escalates (hysteresis), reported scores decay, tightening keeps the app alive (it only drops spawn/net/ioctl/mmap/open), quarantine is terminal and passes only `SYS_EXIT`. If the monitor's state table fills, it degrades to logging — but instant quarantine at score ≥ 95 still fires. Fail-safe, not fail-open. On boot, the proven five-window escalation scenario runs live and its verdicts are printed.
 
-Docs: [`docs/ROADMAP.md`](docs/ROADMAP.md) (roadmap v2: the eight stages to a usable Unix-like core) · [`docs/STAGE1-PR-PLAN.md`](docs/STAGE1-PR-PLAN.md) (the current stage, PR by PR) · [`docs/arch/exceptions.md`](docs/arch/exceptions.md) (PR-1.1 component doc) · [`docs/adr/`](docs/adr/) (architecture decision records) · [`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/M1-PLAN.md`](docs/M1-PLAN.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) (the PR contract) · [`docs/ABI-VERSION.md`](docs/ABI-VERSION.md)
+Docs: [`docs/ROADMAP.md`](docs/ROADMAP.md) (roadmap v2: the eight stages to a usable Unix-like core) · [`docs/STAGE1-PR-PLAN.md`](docs/STAGE1-PR-PLAN.md) (the current stage, PR by PR) · [`docs/arch/exceptions.md`](docs/arch/exceptions.md) (PR-1.1 component doc) · [`docs/arch/panic-audit.md`](docs/arch/panic-audit.md) (the P2-A census and its classification) · [`docs/adr/`](docs/adr/) (74 architecture decision records) · [`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/capacity.md`](docs/capacity.md) (what was NOT raised and why) · [`docs/incident-core-dump.md`](docs/incident-core-dump.md) (the forensics playbook) · [`BUILD.md`](BUILD.md) (the toolchain map and the three citizen types) · [`pkg/THREAT_MODEL.md`](pkg/THREAT_MODEL.md) (the package path's threats) · [`CONTRIBUTING.md`](CONTRIBUTING.md) (the PR contract) · [`docs/ABI-VERSION.md`](docs/ABI-VERSION.md)
 
 ## Roadmap position
 
-The master plan is now [`docs/GAP-ANALYSIS-v2.md`](docs/GAP-ANALYSIS-v2.md) (phases to the full production brief, ≈28 weeks of the current cadence); [`docs/ROADMAP.md`](docs/ROADMAP.md) keeps the stage detail and [`docs/M2-PLAN.md`](docs/M2-PLAN.md) the current milestone. **Current position: Stage 1 + M2 + the M3 security-hardening round complete (ADR-0031 flag hygiene live in the entry and the sigreturn path, ADR-0032 attenuation as a checked relation — spawn/exec/fork, ADR-0033 ELF hardening, persistence + TTY + shell + exec/ELF live); next: the fuzz harnesses (syscall storm / lifecycle / ELF mutations), then real networking and the aarch64 bring-up.** Multi-architecture is designed (ADR-0011: HAL/BSP seam) and enforced by CI cross-arch builds of the policy core.
+The master plan is now [`docs/GAP-ANALYSIS-v2.md`](docs/GAP-ANALYSIS-v2.md) (phases to the full production brief, ≈28 weeks of the current cadence); [`docs/ROADMAP.md`](docs/ROADMAP.md) keeps the stage detail and [`docs/M2-PLAN.md`](docs/M2-PLAN.md) the current milestone. **Current position: Stage 1 + M2 + M3 + the P1/P2 security-audit round complete (ADR-0073..0076: the clean clone, the weak-ECDHE gate, the MAC window, the devreg status split, the panic census, the ARP-flood eviction DoS closed); the fuzz harnesses (syscall storm / lifecycle / ELF mutations) run live in CI; the named debt — the P2 items B..J of the audit round (differential vectors, aliasing proofs, rogue-blob lanes, IOMMU proofs, wide constant-time, monitor property tests) — is in `docs/arch/panic-audit.md` and the round report.** Multi-architecture is designed (ADR-0011: HAL/BSP seam) and enforced by CI cross-arch builds of the policy core.
 
 ## Repository layout
 
@@ -211,11 +249,14 @@ boot-x86_64/              stage 1: the ELF32 multiboot boot stub (pure asm)
 kernel-x86_64/            stage 2: the bootable M1 kernel (x86_64)
 ├── linker.ld               2 MiB link base, pinned entry, 256 KiB stack
 ├── build.rs                -T linker script only for the bare-metal target
+├── blob/                   the trusted ring-3 images + the pkg fixture (built by scripts/build-host-fixtures.sh)
 └── src/
     ├── arch/              UNSAFE ALLOWLIST (ADR-0005): GDT/TSS/IDT + exception entry
     ├── boot/               UNSAFE ALLOWLIST: naked 64-bit entry
     ├── hw.rs               UNSAFE ALLOWLIST: port I/O, rdtsc, cr2, poweroff
     ├── memops.rs           UNSAFE ALLOWLIST: volatile memory + scrub
+    ├── drvstack/           the ring-0 halves of the driver stack (ext2/FAT32/GPT, virtio, e1000, NVMe, AHCI, xHCI, HDA, GFX)
+    ├── ipc_mmio.rs         SYS_DEVREG: the device-register window channel (status rides R10 — ADR-0076)
     ├── serial.rs           COM1 output (safe, over hw primitives)
     ├── multiboot.rs        pure multiboot-info parsing (host-tested)
     ├── frames.rs           FramePool: owners + scrub over the core buddy
@@ -225,15 +266,31 @@ src/                      the policy core (this is the aegis-os crate)
 ├── syscall.rs    capability.rs    memory.rs    buddy.rs
 ├── vfs.rs        fd.rs            pipe.rs     signal.rs
 ├── sched.rs      net.rs           profile.rs  domain.rs
+├── netstack/     TCP/IP + ARP (bounded tables, flood-refusal) + UDP, host-tested over the wire
 ├── monitor.rs    response.rs      ringbuf.rs  sys.rs
 └── lib.rs        Kernel assembly (domains, VFS, scheduler, monitor)
+tls/                      TLS 1.3 client (X25519, ChaCha20-Poly1305, HKDF, Ed25519 pinning) — forbid(unsafe_code)
+pkg/                      the package manager (Ed25519-signed, WAL transactions, LZ4 bomb guards) + its THREAT_MODEL.md
+tcpip/                    the ring-3 netstack SERVICE image (NETSVC contract, spawn_user_elf)
+sdk/                      the guest-side syscall layer for building further ring-3 images
+examples/                 25 ring-3 lanes: hello/files/init/sh/sysstorm/vblk/vnetd/e1kdom/nvmed/ahcid/hdad/gpud/edge/rogue
+                          + the gcc userland (userland-hello, userland-netcat) and userland-rust-hello (the rustc citizen)
+                          + aarch64-boot / aarch64-smoke (the second architecture)
 tests/
 ├── integration.rs   security scenarios (escalation, isolation, telemetry)
-└── linux_like.rs    Linux-semantics scenarios (VFS/pipe/signal/sched/net)
-boot.sh                 one command: build + boot (+ --verify proof mode)
-scripts/check_unsafe.sh the unsafe-allowlist policy + ratchet (CI-enforced)
-docs/                   roadmap, stage plans, ADRs, component docs
+├── linux_like.rs    Linux-semantics scenarios (VFS/pipe/signal/sched/net)
+├── fuzz_elf_loader.rs    300k ELF mutations of the REAL registry images
+├── fuzz_syscall_storm.rs 240k hostile ops: zero panics, zero mask-widening
+└── fuzz_lifecycle.rs      240k spawn/fork/exec/kill: every widening refused
+boot.sh                 one command: build + boot (+ --verify* proof modes)
+scripts/                44 check/verify scripts: unsafe ratchet, asm patterns, fixtures, blobs, citizens, tools
+docs/                   roadmap, stage plans, 74 ADRs, component docs, threat checklists
 ```
+
+The trusted blobs and the signed repo fixture are build products (never
+hand-edited): `scripts/build-host-fixtures.sh` regenerates them deterministically
+from tracked sources — a fresh clone runs the full workspace suite after that one
+command (ADR-0073).
 
 ## License
 
