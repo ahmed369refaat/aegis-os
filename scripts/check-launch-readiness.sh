@@ -61,7 +61,7 @@ host_check "pkg + SDK twins: -p aegis-pkg" aegis-pkg ""
 host_check "SDK: cargo test -p aegis-sdk" aegis-sdk ""
 
 # ── 5. The vendor demo still runs its path (host) ───────────────────
-if (cd examples/vendor-demo && cargo run -q >/dev/null 2>&1); then
+if (cd examples/vendor-demo && cargo run -q --offline >/dev/null 2>&1); then
   row "vendor demo: runs end to end" GO "examples/vendor-demo (G6/D1)"
 else
   row "vendor demo: runs end to end" NO-GO "cd examples/vendor-demo && cargo run"

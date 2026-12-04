@@ -13,7 +13,12 @@ path = "src/main.rs"
 
 [dependencies]
 aegis-sdk = { path = "../../sdk" }
-# The demo's ONLY dependency beyond the SDK: the same sha256 crate
-# pkg-mkrepo uses for its own digests (the vendor computes hashes
-# with their toolchain; the SDK deliberately links none).
-sha256 = "1"
+# The demo's ONLY dependency beyond the SDK: sha2 + hex — the same
+# digest sha256-1 computed, but WITHOUT its tokio/async pull (the
+# sandbox's offline registry carries sha2/hex; a cold checkout must
+# resolve everything offline, and tokio is not vendored). The
+# vendor computes hashes with their own toolchain; the SDK
+# deliberately links none. The vendored/ dir (git-committed) makes the
+# demo build OFFLINE — the sandbox registry cannot fetch, and a cold
+# checkout must still run the demo (the clean-clone contract).
+sha2 = "0.10"

@@ -1,0 +1,9 @@
+# The demo's offline build: the vendored directory replaces crates.io
+# (the sandbox registry cannot fetch; a cold checkout must run the
+# demo — the clean-clone contract). This is ALSO how a real vendor
+# with an air-gapped toolchain pins their build.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

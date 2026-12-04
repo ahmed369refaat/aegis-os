@@ -71,14 +71,11 @@ fn main() {
     // The vendor computes the digest with their own toolchain (the
     // SDK links no hash by policy); this demo uses the workspace's
     // own sha256 crate exactly the way pkg-mkrepo does.
-    // sha256::digest returns a hex String here; the FileSpec wants
-    // the 32 raw bytes — parse the hex back (the demo stays honest
-    // about what the wire carries).
-    let sha_hex = sha256::digest(payload);
+    // sha2 (the digest crate the workspace's own crypto uses):
+    // 32 raw bytes, no hex round-trip, no tokio/async pull.
+    use sha2::{Digest, Sha256};
     let mut sha = [0u8; 32];
-    for (i, b) in sha.as_mut_slice().iter_mut().enumerate() {
-        *b = u8::from_str_radix(&sha_hex[2 * i..2 * i + 2], 16).expect("hex byte");
-    }
+    sha.copy_from_slice(&Sha256::digest(payload));
     let manifest = Builder::new("acme/keepalive", SemVer::release(1, 0, 0))
         .expect("manifest")
         .maintainer("vendor@example.invalid")
