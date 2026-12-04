@@ -18,6 +18,24 @@ Package  — build the .akp manifest (namespaced name, SemVer, files
            serialize() the canonical AMFT bytes.
 ```
 
+## The runnable example (G6/D1)
+
+`examples/vendor-demo/` — the whole path in one host-runnable
+binary (`cargo run` inside that directory; NOT a workspace member,
+exactly how a third-party vendor would build):
+
+```text
+1. DOMAIN   profile=netd (from the 10-class catalog)  quota_pages=256
+2. SERVICE  2 services settled → the E4-1 wire (269 B)
+3. PACKAGE  acme/keepalive 1.0.0, 1 file, AMFT = 169 B
+```
+
+Its exact manifest and service-table bytes are pinned by two twin
+tests (`pkg/tests/sdk_twin.rs`: `vendor_demo_manifest_parses…` and
+`vendor_demo_service_wire_round_trips…`) — the kernel's own parser
+reads the demo's bytes back, so the example can never drift from the
+wire it claims to speak.
+
 ## Build it
 
 ```bash

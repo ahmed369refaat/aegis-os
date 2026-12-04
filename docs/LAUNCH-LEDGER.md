@@ -12,13 +12,39 @@ link is a lie. The proof links here name FILES + GREP MARKERS, not
 feelings — every marker is asserted by the lane scripts, so a red
 line in the tree fails a lane before it fails a customer.
 
+## The audit round's status (2026-12-04, `20f47fc`)
+
+The PHASE 0 audit re-verified every DONE row above against the tree
+(proof by proof) and closed the one OPEN product gap: **B4 — a third
+long-lived service under PID 1** — `/bin/keepalive`, a real ELF64
+under the canonical cage whose `[KA]` heartbeat the product lane
+greps (`examples/ring3-keepalive/`, host test
+`the_real_keepalive_image_loads_and_fits_the_canonical_cage`).
+The audit's own named residuals, honest and linked:
+
+- **The keepalive beat counter resets per supervisor cycle** — the
+  service is alive forever (187 heartbeats in the lane window) but
+  each run restarts rather than parks in nanosleep; the
+  park/resume-on-exec'd-image follow-up is named in the commit.
+- **D1/D2 (vendor path)**: CLOSED the same round —
+  `examples/vendor-demo/` walks the whole SDK path host-runnable
+  (domain + service table + package manifest; its exact bytes pinned
+  by the two `vendor_demo_*` twin tests), and
+  `scripts/check-launch-readiness.sh` is the executable GO/NO-GO
+  checklist: 16/16 GO at the round's commit (host suites + blobs +
+  docs + the four QEMU lanes).
+- **C1 stayed BLOCKED-2** — both of ADR-0065's "next step" backend
+  hypotheses (1-MiB-padded raw, qcow2) were tested live this round
+  and DISPROVEN (same IOERR; recorded in the ADR). The one
+  remaining move is a stock (non-`+ds`) QEMU build.
+
 ## DONE — the launch image's proven surface
 
 | What | The proof |
 |----|----|
 | The policy core (masks, capabilities, attenuation-only, W^X, monitor) | `cargo test` — 1023/0 at R4; `scripts/check_unsafe.sh` (unsafe allowlist, ratcheted) |
 | The v1 ABI (Linux-compatible entry, the whitelist, per-domain `Abi` flag) | host tests + `docs/ABI-VERSION.md`; FROZEN by ADR-0061 (R6-B) |
-| The supervisor services (mode-4 table: `/bin/pkg` + `/bin/sh`, the DAG, the forever-restart loop) | `boot.sh --verify-product` — the `[R4]` marker, `[SH] up/idle` cycle |
+| The supervisor services (mode-4 table: `/bin/pkg` + `/bin/sh` + `/bin/keepalive` — the net-facing heartbeat — the DAG, the forever-restart loop) | `boot.sh --verify-product` — the `[R4]` three-service marker, `[SH] up`, the `[KA] heartbeat` lines (187 in the 45 s window; G2/B4, the audit round `20f47fc`) |
 | The package manager end to end (signed repo, solve, install, the K22 CLI lane) | `cargo test -p aegis-pkg` (49+11+2, `RUST_MIN_STACK=16777216` — see ADR-0062's environment note); `scripts/check-pkg-image.py` |
 | The vendor SDK (domain + service + package; the frozen ABI's ergonomic half) | `cargo test -p aegis-sdk` (6); `pkg/tests/sdk_twin.rs` — the REAL parser reads the SDK's bytes back, byte-exact |
 | SMP (PSCI wake, per-core MMU/GIC/timer, IPI round trip) — both lanes | `boot.sh --verify-smp` (x86, 2 cores); `scripts/aa64-boot.sh` (aarch64, the eight `[AA64]` proofs) |

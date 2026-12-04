@@ -100,3 +100,66 @@ fn sdk_service_wire_decodes_through_the_kernel_decoder() {
     let named: Vec<u16> = deps.iter().copied().filter(|&d| d != u16::MAX).collect();
     assert_eq!(named, vec![1]);
 }
+
+/// G6/D1 (the audit round): the vendor-demo example's manifest — the
+/// SAME builder chain `examples/vendor-demo/src/main.rs` runs — must
+/// parse through the real parser. The demo is the vendor's hands-on
+/// path; this test is its teeth (the demo stops at the out-of-band
+/// signing boundary; the parser acceptance is what the integrator
+/// hands pkg-mkrepo).
+#[test]
+fn vendor_demo_manifest_parses_through_the_real_parser() {
+    let payload: &[u8] = b"#!/aegis/keepalive\n# the net-facing heartbeat service\n";
+    // pkg's own digest (aegis_pkg::sha256::digest) — the same one
+    // pkg-mkrepo stamps manifests with; the demo (examples/) uses the
+    // crates.io sha256 crate, and BOTH produce the same bytes (SHA-256
+    // is SHA-256) — this test uses the workspace's.
+    let sha = aegis_pkg::crypto::sha256::digest(payload);
+    let m = Builder::new("acme/keepalive", SdkSemVer::release(1, 0, 0))
+        .expect("name ok")
+        .maintainer("vendor@example.invalid")
+        .expect("maintainer ok")
+        .description("the net-facing heartbeat service under PID 1")
+        .expect("description ok")
+        .file(FileSpec {
+            path: "/bin/keepalive",
+            perm: 0o755,
+            size: payload.len() as u64,
+            sha256: sha,
+        })
+        .expect("file ok");
+    let mut buf = [0u8; 4096];
+    let n = m.serialize(&mut buf).expect("serialize");
+    let m = Manifest::parse(&buf[..n]).expect("the real parser accepts the demo's bytes");
+    assert_eq!(m.name(), b"acme/keepalive");
+    assert_eq!(m.version, SemVer::release(1, 0, 0));
+    assert_eq!(m.files_len, 1);
+    let f = &m.files[0];
+    assert_eq!(f.path.as_bytes(), b"/bin/keepalive");
+    assert_eq!(f.perm, 0o755);
+    assert_eq!(f.size, payload.len() as u64);
+    assert_eq!(f.sha256, sha);
+}
+
+/// G6/D1: the demo's service table (keepalive + sh with a forward
+/// dep) encodes through the SDK and decodes through the kernel's own
+/// ServiceTable — the mode-4 supervisor's data-page bytes, exactly.
+#[test]
+fn vendor_demo_service_wire_round_trips_the_kernel_decoder() {
+    use aegis_sdk::service::Table as SdkTable;
+    let mut t = SdkTable::new();
+    t.push(Service::new("/bin/keepalive", 1).expect("ka spec"))
+        .expect("push ka");
+    t.push(Service::with_deps("/bin/sh", 1, &[0]).expect("sh spec"))
+        .expect("push sh");
+    let settled = t.settle().expect("the demo's DAG settles");
+    let mut wire = [0u8; 512];
+    let n = settled.encode(&mut wire).expect("the demo's E4-1 wire");
+    let k = ServiceTable::decode(&wire[..n]).expect("the kernel decoder reads the demo's wire");
+    assert_eq!(k.len(), 2);
+    assert_eq!(k.get(0).expect("slot 0").path_str(), "/bin/keepalive");
+    assert_eq!(k.get(1).expect("slot 1").path_str(), "/bin/sh");
+    let deps = k.get(1).expect("slot 1").deps;
+    let named: Vec<u16> = deps.iter().copied().filter(|&d| d != u16::MAX).collect();
+    assert_eq!(named, vec![0]);
+}

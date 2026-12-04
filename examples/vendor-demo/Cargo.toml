@@ -1,0 +1,19 @@
+[package]
+name = "vendor-demo"
+version = "0.1.0"
+edition = "2021"
+description = "G6/D1 (the audit round): the vendor's path end to end — domain + service + package, host-runnable, SDK-only. NOT a workspace member (build + run it on its own, like a real vendor would)."
+license = "MIT"
+
+[[bin]]
+name = "vendor-demo"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+aegis-sdk = { path = "../../sdk" }
+# The demo's ONLY dependency beyond the SDK: the same sha256 crate
+# pkg-mkrepo uses for its own digests (the vendor computes hashes
+# with their toolchain; the SDK deliberately links none).
+sha256 = "1"
