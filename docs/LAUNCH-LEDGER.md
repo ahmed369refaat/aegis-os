@@ -22,10 +22,17 @@ greps (`examples/ring3-keepalive/`, host test
 `the_real_keepalive_image_loads_and_fits_the_canonical_cage`).
 The audit's own named residuals, honest and linked:
 
-- **The keepalive beat counter resets per supervisor cycle** — the
-  service is alive forever (187 heartbeats in the lane window) but
-  each run restarts rather than parks in nanosleep; the
-  park/resume-on-exec'd-image follow-up is named in the commit.
+- **The keepalive beat counter resets per supervisor cycle** — CLOSED
+  the follow-up round (F1): the line is STAMPED (`[KA] b=NN
+  ms=XXXXXXXX` — the beat counter and the monotonic ms via
+  clock_gettime nr 228), and the lane now reads the lines AS DATA
+  (`scripts/check-keepalive-stamps.py`: counter advances, ms
+  monotone, gap >= 290 ms). The live proof at the round's commit:
+  187 beats, counter 01..bb, gap 302-318 ms — ONE process parking in
+  nanosleep and resuming, not a respawn churn (the 300 ms sleep is
+  holding per-beat). The stamp's own found-live lesson: nr 263 is
+  the stat family (263 died honestly as an unmapped nr on the first
+  build); and tv_sec's low half is ts+0, not ts+4.
 - **D1/D2 (vendor path)**: CLOSED the same round —
   `examples/vendor-demo/` walks the whole SDK path host-runnable
   (domain + service table + package manifest; its exact bytes pinned

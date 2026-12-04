@@ -593,7 +593,7 @@ case "${1:-}" in
       "[R4] product services up: /bin/pkg + /bin/sh + /bin/keepalive under PID 1, forever"  # the table supervisor
       "[ETC ] /etc/os-release: "  # R10-C: the vendor bytes mounted
       "[SH] up"  # the shell banner (the operator's console)
-      "[KA] heartbeat beat="  # G2/B4: the keepalive service is ALIVE under PID 1 (net-facing, forever)
+      "[KA] b="  # G2/B4+F1: the keepalive service ALIVE under PID 1, its line STAMPED (beat counter + monotonic ms; check-keepalive-stamps.py reads them as data)
     )
     ;;
   # R3-A/1 (ADR-0057): the e1000e lane — the Intel NIC family
@@ -907,9 +907,17 @@ fi
 # q35/noiommu lanes only (GPT partition 2, the ESP) — it runs AFTER
 # the check, appending past the ext2 partition (LBA 296 > 289) so
 # the /pkgsrc bytes survive untouched.
-if [ "$MODE" = "verify" ] || [ "$MODE" = "run" ]; then
+if [ "$MODE" = "verify" ] || [ "$MODE" = "run" ] || [ "$MODE" = "product" ]; then
   python3 "$(dirname "$0")/scripts/mkext2.py"
-  python3 "$(dirname "$0")/scripts/check-pkgsrc-image.py"
+  # The product lane mounts the SAME ext2 image its MACHINE_ARGS
+  # carry (-drive id=sd0... file=target/sdisk0.img) — a clean clone
+  # with no stale target/ made the lane die on a missing image (rc=1
+  # before the fork marker; found live after a sandbox recycle). The
+  # byte-exact host check stays on verify/run only: product mode
+  # reads the disk, it does not prove it.
+  if [ "$MODE" = "verify" ] || [ "$MODE" = "run" ]; then
+    python3 "$(dirname "$0")/scripts/check-pkgsrc-image.py"
+  fi
 fi
 if [ "$MODE" = "verify" ] && { [ "${1:-}" = "--verify-q35" ] || [ "${1:-}" = "--verify-q35-noiommu" ]; }; then
   # The ESP slice: mkfat32.py grows the SAME disk with GPT partition 2
@@ -1581,6 +1589,13 @@ elif [ "$MODE" = "product" ]; then
   fi
   if grep -q "Hello from AegisOS domain 1" "$LOG"; then
     echo "PRODUCT FAIL: the PROOF walk ran (hello-domain marker present) — the fork did not skip it"
+    ok=0
+  fi
+  # F1 (the follow-up round): the stamped heartbeat's own proof — the
+  # [KA] lines read as DATA: the beat counter must advance, the ms
+  # stamp stay monotone, and the gap hold at >= 290 ms (the 300 ms
+  # nanosleep on ONE live process; a respawn churn beats far faster).
+  if ! python3 "$(dirname "$0")/scripts/check-keepalive-stamps.py" "$LOG"; then
     ok=0
   fi
   if grep -qF "M1-EXIT-CRITERIA: PASS" "$LOG"; then

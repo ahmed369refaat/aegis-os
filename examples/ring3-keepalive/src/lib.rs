@@ -19,6 +19,15 @@
 //! lane's honest scope; the data path itself is proven by the
 //! netd/vnetd/tcpipd lanes).
 //!
+//! F1 (the follow-up round): the line is STAMPED — the beat counter
+//! and the monotonic ms ride every heartbeat, so ONE log line tells
+//! the operator the service is one live process whose counter
+//! advances (not a respawn churn with a fixed "beat=1"). The stamp
+//! path uses clock_gettime nr 228 (263 is the stat family; the
+//! first attempt called 263, the kernel's nr translation refused
+//! it honestly as unmapped, and the service died on the bad call —
+//! the refusal was the kernel being right).
+//!
 //! Invariants: only its own cage pages (text RX 0x400000, data RW
 //! 0x403000); the stack is the kernel's fresh one (used after the
 //! S3 argc/argv check only); ends NEVER (no exit on the success
@@ -34,7 +43,7 @@ use core::arch::global_asm;
 global_asm!(
     r#"
     .section .data
-ka_msg:  .ascii "[KA] heartbeat beat=1\n"      /* 22 bytes */
+ka_msg:  .ascii "[KA] b=XX ms=YYYYYYYY\n"      /* 22 bytes: XX=beat hex, YYYYYYYY=ms hex */
     .org 0x100
 ka_req:  .quad 0
          .quad 300000000                        /* 300 ms */
@@ -43,6 +52,13 @@ ka_rem:  .quad 0
          .quad 0
     .org 0x200
 ka_no:   .ascii "[KA] no argv\n"                 /* 13 bytes */
+    .org 0x300
+ka_ts:   .quad 0                                  /* clock_gettime ts.tv_sec  */
+         .quad 0                                  /* ts.tv_nsec              */
+    .org 0x310
+ka_stamp:.quad 0                                  /* 8 hex digit buffer      */
+    .org 0x320
+HEXDIG:  .ascii "0123456789abcdef"
     .org 0x7f8
 ka_beat: .quad 0                                    /* the beat counter (data-zero; the bss-tail form is not needed — the loader zero-fills nothing here, the FIRST beat writes 1) */
 "#,
@@ -61,13 +77,62 @@ _start:
     cmp rax, 1
     jl .no_argv
 
-    /* bss beat counter at 0x403800 (the loader's zero-fill makes it
-     * 0 on a correct image — the first beat writes 1). */
+    /* r12: the beat counter — starts at 1, bumps every beat, shown
+     * as its low 8 bits in hex (the log line's own arithmetic). */
     mov r12d, 1
 .heartbeat:
     mov dword ptr [0x00403800], r12d    /* publish the beat */
 
-    /* write(1, msg@0x403000, 20): the [KA] heartbeat line */
+    /* ── the stamp path (F1) ───────────────────────────────────
+     * clock_gettime(CLOCK_MONOTONIC=1, ts@0x403300) — Linux x86-64
+     * nr 228. tv_nsec (ts+8) → ms = nsec/1e6, 8 hex digits into
+     * 0x403310. Then the beat's two hex nibbles. Both patched into
+     * the fixed line before the write. */
+    mov eax, 228
+    mov edi, 1
+    mov rsi, 0x00403300
+    syscall
+    /* ms = sec*1000 + nsec/1e6 — the FULL monotonic ms since boot
+     * (32 bits: wraps at 49.7 days; a lane window is 45 s). The
+     * nsec-only form wrapped every second and made the sequence
+     * unreadable — same fix, one multiply wider. */
+    mov eax, dword ptr [0x00403300]     /* tv_sec low 32 (ts+0: the u64 low half; +4 was the high half) */
+    mov ecx, 1000
+    mul ecx                              /* rdx:rax = sec*1000 */
+    mov r8d, edx
+    mov r9d, eax
+    mov eax, dword ptr [0x00403308]      /* tv_nsec low 32 */
+    mov ecx, 1000000
+    xor edx, edx
+    div ecx                              /* eax = nsec/1e6 */
+    add eax, r9d
+    adc edx, r8d                         /* edx carry — folded, 32-bit total */
+    mov rbx, 0x00403310
+    mov ecx, 8
+1:  rol eax, 4
+    mov edx, eax
+    and edx, 0x0f
+    movzx edx, byte ptr [rdx + 0x00403320]   /* HEXDIG */
+    mov [rbx], dl
+    inc rbx
+    loop 1b
+    /* copy the 8 stamp digits into the line (offset 0x0D..0x14) */
+    mov rsi, 0x00403310
+    mov rdi, 0x0040300d
+    mov ecx, 8
+    rep movsb
+    /* the beat's two hex nibbles into the line (offset 0x05..0x06) */
+    mov eax, r12d
+    mov edx, eax
+    shr edx, 4
+    and edx, 0x0f
+    movzx edx, byte ptr [rdx + 0x00403320]
+    mov byte ptr [0x00403007], dl
+    and eax, 0x0f
+    movzx eax, byte ptr [rax + 0x00403320]
+    mov byte ptr [0x00403008], al
+
+    /* write(1, msg@0x403000, 22): the stamped [KA] line */
     mov eax, 1
     mov edi, 1
     mov esi, 0x00403000
