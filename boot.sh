@@ -1001,8 +1001,13 @@ if [ "$MODE" = "verify" ]; then
   fi
   # The PS/2 lane's own driver run: lean QMP mode — one key at the
   # kernel's armed marker, no GFX to capture, no USB window.
+  # G2 (the merge round): the 180 s budget was written when the lane
+  # ran a SHORT boot; the lane shares the base walk now (the E1-2/
+  # E2-3/E4-1 supervisor rounds + the guard-page #PF ride after the
+  # keyboard proofs), and a loaded box hit the kill at ~181 s with
+  # four markers unprinted — the same room q35 gets.
   if [ "${1:-}" = "--verify-ps2" ]; then
-    QEMU_TIMEOUT=180
+    QEMU_TIMEOUT=600
     rm -f /tmp/qmp.sock
     touch "$LOG"
     (python3 "$(dirname "$0")/scripts/qmp_drive.py" "$LOG" ps2 >/tmp/qmp-drive.log 2>&1 &)
@@ -1024,18 +1029,23 @@ if [ "$MODE" = "verify" ]; then
   fi
   # The GPU lane: the whole kmain (the syscall audit) before the driver
   # phase, then the domain's seven commands and the teardown; the QMP
-  # driver dumps the scanout after the teardown marker.
+  # driver dumps the scanout after the teardown marker. G2 (the merge
+  # round): the same base-walk room as ps2/audio — the E1-2/E2-3/
+  # E4-1/guard markers ride after the teardown, and 300 s cut them
+  # off on a loaded box (the scanout itself was already proven).
   if [ "${1:-}" = "--verify-gpu" ]; then
-    QEMU_TIMEOUT=300
+    QEMU_TIMEOUT=600
     rm -f /tmp/qmp.sock /tmp/screen-gpu.ppm
     touch "$LOG"
     (python3 "$(dirname "$0")/scripts/qmp_drive.py" "$LOG" gpu >/tmp/qmp-drive.log 2>&1 &)
   fi
   # The audio lane: the same kernel image (the whole kmain), the
-  # domain's ~170 ms of streaming and the teardown; 300s is the ps2
-  # lane's budget plus headroom for the codec's timer under load.
+  # domain's ~170 ms of streaming and the teardown. G2 (the merge
+  # round): 300 s was the ps2 budget BEFORE it carried the base walk;
+  # audio carries it too (E1-2/E2-3/E4-1/guard ride after the codec),
+  # and a loaded box hit the kill mid-walk — same room as ps2/q35.
   if [ "${1:-}" = "--verify-audio" ]; then
-    QEMU_TIMEOUT=300
+    QEMU_TIMEOUT=600
   fi
   # P3-2: the WAV is written by the PREVIOUS run's QEMU if it is left
   # in place — reset it so a stale file can never pass the host check.
