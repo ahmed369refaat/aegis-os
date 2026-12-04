@@ -63,6 +63,14 @@ echo "==> [host] building the /bin/pkg manager image + the pkg-caller blob"
 cargo build -p aegis-pkg --bin pkg --profile pkg-image --target x86_64-unknown-none
 python3 scripts/check-pkg-image.py target/x86_64-unknown-none/pkg-image/pkg
 strip --strip-all target/x86_64-unknown-none/pkg-image/pkg -o kernel-x86_64/blob/pkg.bin
+# G2/B4 (the audit round): the keepalive service image — the same
+# recipe boot.sh step [0c] uses (rustc --emit=obj + `ld -n`; the
+# nmagic packing keeps the kernel inside its two-2-MiB window).
+rustc --edition 2021 --crate-type=lib --emit=obj \
+      --target x86_64-unknown-none -O "examples/ring3-keepalive/src/lib.rs" \
+      -o "target/keepalive.o"
+ld -T "examples/ring3-keepalive/keepalive.ld" \
+   -o "kernel-x86_64/blob/keepalive.elf" "target/keepalive.o"
 
 rustc --edition 2021 --crate-type=lib --emit=obj \
     --target x86_64-unknown-none -O examples/ring3-pkg-caller/src/lib.rs \

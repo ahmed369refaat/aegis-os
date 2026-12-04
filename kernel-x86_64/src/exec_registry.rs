@@ -61,6 +61,13 @@ pub const EXEC_SH_ELF: &[u8] = include_bytes!("../blob/ring3-sh.bin");
 // bare-metal build fails LOUDLY if boot.sh step `[0d]` was skipped.
 #[cfg(not(test))]
 pub const EXEC_PKG_ELF: &[u8] = include_bytes!("../blob/pkg.bin");
+// G2/B4: the keepalive service image (see REGISTRY above). Built by
+// boot.sh [0c]; in host-test builds a 16-byte ELF-magic stub (same
+// discipline as PKG — the registry's SHAPE is what tests pin).
+#[cfg(not(test))]
+pub const KEEPALIVE_ELF: &[u8] = include_bytes!("../blob/keepalive.elf");
+#[cfg(test)]
+pub const KEEPALIVE_ELF: &[u8] = &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(test)]
 pub const EXEC_PKG_ELF: &[u8] = &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(test)]
@@ -95,6 +102,14 @@ pub const REGISTRY: &[RegistryEntry] = &[
     // buffers, SERVICE-taught headroom), see user_layout::SHELL.
     shell_entry("/bin/sh", EXEC_SH_ELF),
     service_entry("/bin/pkg", EXEC_PKG_ELF),
+    // G2/B4 (the audit round): the THIRD long-lived product service
+    // — the net-facing keepalive. A real ELF64 under the canonical
+    // contract (the exec-target recipe): an asm heartbeat loop that
+    // writes a [KA] line and sleeps 300 ms, FOREVER — it never exits
+    // on its own; the mode-4 supervisor's restart policy is the only
+    // thing that ever replaces it. Linked by boot.sh step [0c] into
+    // blob/keepalive.elf.
+    entry("/bin/keepalive", KEEPALIVE_ELF),
 ];
 
 const fn entry(path: &'static str, image: &'static [u8]) -> RegistryEntry {
@@ -345,6 +360,24 @@ pub fn exec_quota_check(
 
 #[cfg(test)]
 mod n2_tests {
+    /// G2/B4 (the audit round): the REAL keepalive.elf (the blob
+    /// boot.sh/fixtures builds — NOT the cfg(test) stub) must pass the
+    /// full exec shape: the loader's plan, the canonical cage, and a
+    /// fresh-domain spawn through the real policy gate. This is the
+    /// host mirror of the product lane's third-service execve.
+    #[test]
+    fn the_real_keepalive_image_loads_and_fits_the_canonical_cage() {
+        // Host tests run from the crate dir; the blob is the PARENT's.
+        let elf = std::fs::read("../kernel-x86_64/blob/keepalive.elf")
+            .expect("boot.sh/fixtures must have built blob/keepalive.elf");
+        let plan = aegis_os::elf::build_exec_plan(&elf)
+            .unwrap_or_else(|e| panic!("keepalive.elf must load: {e:?}"));
+        assert!(
+            crate::mm::user::exec_cage_check(&plan, &crate::mm::user_layout::CANONICAL).is_ok(),
+            "keepalive must fit the canonical cage"
+        );
+    }
+
     use super::*;
 
     /// The round's exact numbers: a 20-page image.
@@ -396,7 +429,12 @@ mod n2_tests {
         // builds — its cage/quota proof belongs to the boot lane that
         // has the REAL image (boot.sh greps it); skipping it here is
         // not a coverage hole, it is the documented split.
-        for entry in REGISTRY.iter().filter(|e| e.path != "/bin/pkg") {
+        // G2/B4: /bin/keepalive rides the SAME split (its ELF is a
+        // build product; host builds carry the 16-byte stub).
+        for entry in REGISTRY
+            .iter()
+            .filter(|e| e.path != "/bin/pkg" && e.path != "/bin/keepalive")
+        {
             let plan = aegis_os::elf::build_exec_plan(entry.image)
                 .unwrap_or_else(|e| panic!("{} must be a loadable ELF: {e:?}", entry.path));
             assert!(

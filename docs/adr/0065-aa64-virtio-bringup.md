@@ -140,3 +140,29 @@ request processing are all device-confirmed.
 proven proofs (EL2→EL1, MMU, demand map, EL0 round trip, GIC
 timer, SMP) plus the R7-B slice state (LIVE to device-complete,
 BLOCKED-2 recorded — never a silent skip, never a parked pass).
+## UPDATE (2026-12-04, the audit round)
+
+The sandbox recycle cost the aarch64 QEMU binary; it is back
+(re-extracted under `tools/aarch64-qemu` from
+`qemu-system-arm/common/data`, 1:10.0.13+ds-0+deb13u1) and the
+R7-B lane runs again — with BOTH of the "next session's exact first
+steps" hypotheses now DISPROVEN live:
+
+1. **1-MiB-padded raw image: same IOERR.** The 64-KiB geometry
+   corner is not the cause (the read still completes used-ring len
+   516, status byte 1).
+2. **qcow2 backend: same IOERR.** Converted and rerun through
+   `-drive format=qcow2` — the backend graph shape is not the cause
+   either.
+
+What remains is the third candidate from the original list: a
+stock (non-`+ds`) QEMU 10 build to falsify the Debian patch-set
+suspicion directly. That build fits a full session on its own and
+is the ONLY remaining move on this item; until it happens the
+BLOCKED-2 verdict stands unchanged (the lane's gate accepts both
+terminal states, and the five PASS proofs above it stay green on
+every run).
+
+The lane script now finds the binary via
+`AA64_QEMU` (default: the extracted path above), so a future
+recycle costs one re-extract, not a lane edit.

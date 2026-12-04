@@ -43,7 +43,7 @@
 # examples/aarch64-boot/src/lib.rs's module doc.
 set -u
 cd "$(dirname "$0")/.."
-QEMU=/home/z/my-project/tools/qemu-system-aarch64
+QEMU=${AA64_QEMU:-/home/z/my-project/tools/aarch64-qemu/usr/bin/qemu-system-aarch64}
 source /home/z/my-project/tools/env.sh 2>/dev/null || true
 
 if [ ! -x "$QEMU" ]; then

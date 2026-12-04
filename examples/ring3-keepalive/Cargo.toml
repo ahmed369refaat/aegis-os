@@ -1,0 +1,9 @@
+[package]
+name = "ring3-keepalive"
+version = "0.1.0"
+edition = "2021"
+description = "AegisOS product service: the netd keepalive heartbeats forever under PID 1 (G2/B4). Built to a real ELF64 by boot.sh (rustc --emit=obj + ld); NOT a workspace member."
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"

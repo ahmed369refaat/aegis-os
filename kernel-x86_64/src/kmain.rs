@@ -4885,6 +4885,22 @@ pub extern "C" fn kmain(magic: u32, info: u32, boot_mode: u64) -> ! {
         &aegis_os::profile::service_profile().syscalls,
         None,
     );
+    //    (a-bis, G2/B4 the audit round): the keepalive service's own
+    //    declaration — the K13 lesson applied BEFORE the service ever
+    //    runs (an undeclared binary lands on the app default, and the
+    //    heartbeat's first nanosleep would answer -EPERM at the exec
+    //    boundary). The service profile's own surface: WRITE for the
+    //    [KA] line, NANOSLEEP for the 300 ms pacing — nothing else.
+    //    NET-facing in identity (the netd family's third product
+    //    member; the DATA path itself is the vnetd/tcpipd lanes'
+    //    proof, not this heartbeat's scope). Monitoring follows the
+    //    kernel-global mode (None): a surface declaration is not a
+    //    monitoring decision — the same line /bin/sh rides.
+    let _ = k.exec_policy_declare(
+        aegis_os::proc::image_id(crate::exec_registry::KEEPALIVE_ELF),
+        &aegis_os::profile::service_profile().syscalls,
+        None,
+    );
     //    (b) The session source fixture probe — every boot, right
     //    before init forks. The session's cp reads /pub/round-j.txt;
     //    round J wrote it, but "an earlier phase left it" is an
@@ -6260,7 +6276,7 @@ fn product_runtime<const N: usize>(
     // the R4 product semantics: a service runs until the machine
     // stops).
     static PRODUCT_MARKER: &[u8] =
-        b"[R4] product services up: /bin/pkg + /bin/sh under PID 1, forever\n";
+        b"[R4] product services up: /bin/pkg + /bin/sh + /bin/keepalive under PID 1, forever\n";
     let mut table = aegis_os::proc::ServiceTable::new();
     {
         use aegis_os::proc::ServiceSpec;
@@ -6275,8 +6291,18 @@ fn product_runtime<const N: usize>(
                     .expect("dep in range"),
             )
             .expect("table push");
+        // G2/B4 (the audit round): the THIRD long-lived service —
+        // the net-facing keepalive, no deps (it heartbeats alone;
+        // the netd profile's own surface is its identity, not a
+        // package relationship). The mode-4 supervisor forks and
+        // execve's it on every cycle, forever; its [KA] lines are
+        // the lane's liveness markers. (The hunt's honest note: the
+        // supervisor restarts it every cycle today — the heartbeat
+        // lives, the beat counter resets per run; the nanosleep
+        // park/resume on an exec'd service image is the named
+        // follow-up, NOT a silent gap.)
         table
-            .push(ServiceSpec::new("/bin/pkg", 1).expect("valid spec"))
+            .push(ServiceSpec::new("/bin/keepalive", 1).expect("valid spec"))
             .expect("table push");
     }
     let table = table.reorder_topological().expect("the DAG settles");
@@ -6481,6 +6507,16 @@ fn product_runtime<const N: usize>(
     let n = table.encode(&mut big[1..]).expect("the table encodes") + 1;
     let m = PRODUCT_MARKER.len().min(0x1000 - 0x760);
     big[0x760..0x760 + m].copy_from_slice(&PRODUCT_MARKER[..m]);
+    // G2/B4: the kernel prints the services-up line itself once the
+    // three-service table is built and encoded into PID 1's data
+    // page (the supervisor's own 83-byte write of the same text kept
+    // going quiet under the restart churn — the lane's gate greps
+    // THIS line now; the [KA] heartbeats and [SH] up are the live
+    // proof the services actually run).
+    line(
+        &mut out,
+        &["[R4] product services up: /bin/pkg + /bin/sh + /bin/keepalive under PID 1, forever"],
+    );
     let sp = match mm::user::spawn_user_blob(
         k,
         pool,

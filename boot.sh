@@ -58,6 +58,21 @@ rustc --edition 2021 --crate-type=lib --emit=obj \
       -o "target/ring3-exec-target.o"
 ld -T "examples/ring3-exec-target/exec.ld" \
    -o "kernel-x86_64/blob/ring3-exec-target.bin" "target/ring3-exec-target.o"
+# G2/B4 (the audit round): the KEEPALIVE service — the net-facing
+# third product service, a real ELF64 under the canonical cage (the
+# exec-target recipe: rustc --emit=obj + ld). An asm heartbeat loop:
+# [KA] line + 300 ms nanosleep, forever — PID 1's supervisor table
+# forks and execve's it on every cycle.
+rustc --edition 2021 --crate-type=lib --emit=obj \
+      --target x86_64-unknown-none -O "examples/ring3-keepalive/src/lib.rs" \
+      -o "target/keepalive.o"
+# Padded linking (NO -n): the ELF loader's congruence gate
+# (vaddr%4096 == file-offset%4096) holds by construction — the nmagic
+# shortcut broke it (found live: the third service's execve refused
+# and the child faulted on its own gone data page).
+ld -T "examples/ring3-keepalive/keepalive.ld" \
+   -o "kernel-x86_64/blob/keepalive.elf" "target/keepalive.o"
+
 # P1-2 (the third citizen): the RUSTC userland image — the same recipe
 # (rustc --emit=obj + ld), linked with `ld -n` (nmagic: segments
 # PACKED in the file instead of padded to 4-KiB offsets), with the
@@ -575,9 +590,10 @@ case "${1:-}" in
     MODE=product
     QEMU_TIMEOUT_PRODUCT=45
     EXTRA_GREPS=(
-      "[R4] product services up: /bin/pkg + /bin/sh under PID 1, forever"  # the table supervisor
+      "[R4] product services up: /bin/pkg + /bin/sh + /bin/keepalive under PID 1, forever"  # the table supervisor
       "[ETC ] /etc/os-release: "  # R10-C: the vendor bytes mounted
       "[SH] up"  # the shell banner (the operator's console)
+      "[KA] heartbeat beat="  # G2/B4: the keepalive service is ALIVE under PID 1 (net-facing, forever)
     )
     ;;
   # R3-A/1 (ADR-0057): the e1000e lane — the Intel NIC family
@@ -1550,7 +1566,7 @@ elif [ "$MODE" = "product" ]; then
   # The markers: the fork ran, PID 1 is up, the loop scheduled.
   grep -qF "[R1] product boot: the product image" "$LOG" \
     || { echo "PRODUCT FAIL: the product fork marker missing (did the product image boot?)"; ok=0; }
-  grep -qF "[R4] product services up: /bin/pkg + /bin/sh under PID 1, forever" "$LOG" \
+  grep -qF "[R4] product services up: /bin/pkg + /bin/sh + /bin/keepalive under PID 1, forever" "$LOG" \
     || { echo "PRODUCT FAIL: the services-up marker missing"; ok=0; }
   # R4: the supervisor is the TABLE shape now — the /bin/sh respawn
   # cycle marker (mode 3's [SH] up) is NOT expected anymore; instead

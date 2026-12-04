@@ -687,15 +687,24 @@ _ring3_start:
     jne 578f
     cmp byte ptr [0x004037ff], 0
     jne 578f
-    mov eax, 1                        /* write(1, marker, 66) — the
+    mov eax, 1                        /* write(1, marker, 83) — the
                                           services-up marker, from the
                                           data page the kernel filled
                                           at spawn (every blob
-                                          message's contract) */
+                                          message's contract). G2/B4:
+                                          the marker grew to 83 bytes
+                                          (three services: pkg, sh,
+                                          keepalive) — 0x760+83 =
+                                          0x7b3, clear of the 0x7ff
+                                          cycle counter. */
     mov edi, 1
     mov rsi, 0x00403760
-    mov edx, 66
+    mov edx, 83
     syscall
+    /* the raw write return lives at 0x4037b8 (clear of the 0x7b3
+     * marker end) — the kernel prints the verdict line below once
+     * per boot from the data page; the audit hunt's last probe. */
+    mov qword ptr [0x004037b8], rax
 578: mov eax, 57                       /* fork() - nr 57 */
     syscall
     test rax, rax
