@@ -263,7 +263,8 @@ const DEVICE_STUBS: [extern "C" fn(); 64] = [
 /// a wired vector. Valid for the exceptions (0..=31), the legacy IRQ
 /// catch-alls (32..=47), the LAPIC timer (48), the broker-owned
 /// device vectors (49..=112) and the LAPIC spurious vector (255) —
-/// see `idt::load` for the wiring policy.
+/// see `idt::load` for the wiring policy. Any OTHER vector routes to
+/// the spurious no-op stub (never a panic — see the panic audit).
 pub fn vector_handler(vector: u8) -> (u64, u8) {
     let stub: extern "C" fn() = match vector {
         0 => v00,
@@ -318,7 +319,31 @@ pub fn vector_handler(vector: u8) -> (u64, u8) {
         // 49..=112: the broker-owned device vectors (ADR-0019).
         49..=112 => DEVICE_STUBS[(vector - 49) as usize],
         255 => v255,
-        _ => panic!("vector_handler: not a wired vector (0..=48, 255)"),
+        // P2-A (panic audit): an UNWIRED vector routes to the
+        // spurious no-op stub, never a panic. Today's only caller
+        // (idt::load) feeds 0..=112 and 255, so this arm is dead —
+        // but a future caller passing anything else must degrade to
+        // a named no-op delivery, not crash the kernel (a device
+        // cannot be made to panic us by smuggling a vector number).
+        _ => v255,
     };
     (stub as usize as u64, ist_for(vector))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P2-A (the panic audit): an UNWIRED vector answers the
+    /// spurious no-op stub, not a panic. The wiring caller feeds
+    /// 0..=112 and 255 today; a future caller feeding anything else
+    /// must degrade to a no-op delivery — the audit's proof.
+    #[test]
+    fn unwired_vectors_route_to_the_spurious_noop_not_a_panic() {
+        for v in [113u8, 200, 254] {
+            let (stub, _ist) = vector_handler(v);
+            let (spurious, _) = vector_handler(255);
+            assert_eq!(stub, spurious, "vector {v} must be the no-op stub");
+        }
+    }
 }
